@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>模拟通行密钥登录</title>
+<div role="tablist">
+  <button id="password" role="tab" aria-selected="true">账号密码</button>
+  <button id="passkey" role="tab" aria-selected="false">通行密钥</button>
+</div>
+<form id="passwordForm">
+  <input name="username" value="password-tab-id">
+  <input name="password" type="password">
+  <button type="button">立即登录</button>
+</form>
+<app-login-by-webauthn id="passkeyPanel"></app-login-by-webauthn>
+<template id="formTemplate">
+  <form id="webauthnLoginForm">
+    <input name="username" type="text" value="cached-student-id">
+    <button id="webauthSubmitBtn" type="button">立即登录</button>
+  </form>
+</template>
+<script>
+const get = (id) => document.getElementById(id);
+const trace = (message) => console.log("sso-fixture:" + message);
+const mode = new URL(location.href).searchParams.get("mode");
+let restored = false;
+let handshakeReplaced = false;
+
+function showPassword() {
+  get("passkey").setAttribute("aria-selected", "false");
+  get("password").setAttribute("aria-selected", "true");
+  get("passkeyPanel").replaceChildren();
+  get("passwordForm").hidden = false;
+}
+function showPasskey() {
+  get("passkey").setAttribute("aria-selected", "true");
+  get("password").setAttribute("aria-selected", "false");
+  get("passwordForm").hidden = true;
+  const form = get("formTemplate").content.firstElementChild.cloneNode(true);
+  get("passkeyPanel").replaceChildren(form);
+  const submit = form.querySelector("button");
+  // The transient panel can finish its validation even after initialization
+  // has removed it. A stale reference may now look enabled to the caller.
+  if (!restored) {
+    submit.disabled = true;
+    setTimeout(() => { submit.disabled = false; }, 1100);
+  }
+  submit.onclick = (event) => {
+    const current = form.isConnected && get("webauthnLoginForm") === form;
+    if (event.isTrusted) trace("user-click");
+    trace("submit:" + (current ? "live:" : "detached:") + form.elements.username.value);
+    if (!current) return;
+    if (mode === "toast") {
+      const error = document.createElement("div");
+      error.className = "normal-toast";
+      error.innerHTML = '<div role="alert" class="ant-alert-message">通行密钥认证失败</div>';
+      get("passkeyPanel").append(error);
+      return;
+    }
+    // The same component becomes visible again after the simulated browser
+    // confirmation. It still has an enabled button before the redirect.
+    form.remove();
+    setTimeout(() => { get("passkeyPanel").append(form); trace("confirmed"); }, 150);
+    setTimeout(() => location.replace("https://epay.ecnu.edu.cn/after-sso"), mode === "manual" ? 4000 : 600);
+  };
+}
+get("password").onclick = showPassword;
+get("passkey").onclick = showPasskey;
+get("passwordForm").querySelector("button").onclick = () => trace("password-submit");
+get("passwordForm").querySelector("[name=username]").oninput = () => trace("password-id-changed");
+setTimeout(() => { showPassword(); trace("init-reset"); }, 500);
+setTimeout(() => {
+  restored = true;
+  showPasskey();
+  trace("preference-restored");
+}, 1100);
+
+window.replaceDuringHandshake = () => {
+  if (!restored || handshakeReplaced || mode !== "handshake") return;
+  handshakeReplaced = true;
+  showPasskey();
+  trace("handshake-replacement");
+};
+</script>
+</html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN" data-layout="MOCK_LAYOUT">
+<meta charset="utf-8">
+<title>电量查询测试</title>
+<button id="utilities">水电缴费</button>
+<button id="electricity" hidden>用电缴费</button>
+<form id="dorm" hidden onsubmit="return false">
+  <label>缴费区域 <select id="area"></select></label>
+  <label>缴费楼栋 <select id="building"></select></label>
+  <label>缴费楼层 <select id="floor"></select></label>
+  <label>缴费房间 <select id="room"></select></label>
+  <button id="query" type="button">查询</button>
+  <button id="pay" type="button">立即缴费</button>
+  <label>剩余电量 <input id="remaining" readonly value="999.99"></label>
+</form>
+<template id="bootstrap-field">
+  <div class="form-group">
+    <label class="col-sm-3 control-label"></label>
+    <div class="col-sm-9"></div>
+  </div>
+</template>
+<script>
+const byId = (id) => document.getElementById(id);
+const trace = (event) => console.log("fixture:" + event);
+const bootstrap = document.documentElement.dataset.layout === "bootstrap";
+if (bootstrap) {
+  // The portal uses a bare label with no htmlFor, and a sibling Bootstrap
+  // column containing the control. Recreate that shape for all five fields.
+  for (const label of byId("dorm").querySelectorAll("label")) {
+    const row = byId("bootstrap-field").content.firstElementChild.cloneNode(true);
+    row.querySelector("label").textContent = label.firstChild.textContent.trim();
+    row.querySelector(".col-sm-9").append(label.querySelector("select,input"));
+    label.replaceWith(row);
+  }
+}
+const options = (id, labels) => byId(id).replaceChildren(
+  new Option("请选择", ""), ...labels.map((label, index) => new Option(label, String(index + 1)))
+);
+const downstream = {
+  area: ["building", ["同普路2号楼", "同普路1号楼"]],
+  building: ["floor", ["3", "4"]],
+  floor: ["room", ["1401", "1402", "1403"]],
+};
+for (const id of ["area", "building", "floor", "room"]) {
+  options(id, id === "area" ? ["剑川路公寓", "普陀校外公寓"] : []);
+  byId(id).onchange = () => {
+    trace(id + "=" + byId(id).selectedOptions[0].text);
+    if (downstream[id]) {
+      const [next, labels] = downstream[id];
+      setTimeout(() => options(next, labels), 170);
+    }
+  };
+}
+if (bootstrap) {
+  byId("area").selectedIndex = 1; // The selected area and building are initially wrong.
+  options("building", ["剑川路3号楼"]);
+  byId("building").selectedIndex = 1;
+}
+byId("utilities").onclick = () => {
+  trace("utilities");
+  byId("utilities").hidden = true;
+  byId("electricity").hidden = false;
+};
+byId("electricity").onclick = () => {
+  trace("electricity");
+  if (!confirm("请核对房间信息")) return;
+  trace("confirmed");
+  byId("electricity").hidden = true;
+  byId("dorm").hidden = false;
+};
+byId("pay").onclick = () => trace("PAYMENT_CLICKED");
+byId("query").onclick = () => {
+  trace("query");
+  setTimeout(() => { byId("remaining").value = "MOCK_RESULT"; }, 400);
+};
+</script>
+</html>

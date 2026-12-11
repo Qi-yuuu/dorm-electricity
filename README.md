@@ -1,0 +1,98 @@
+# 华东师大宿舍电量
+
+一个 Windows 桌面小程序，每小时四次查询校园缴费平台，在系统通知区域或副屏任务栏旁显示宿舍剩余电量。使用独立 WebView2 时，可以完全退出日常使用的 Edge。
+
+新电脑上如何登录学校、确认查询成功、设置副屏或开机自启，见[新电脑安装指南](docs/新电脑安装指南.md)。
+
+## 第一次使用 · 独立 WebView2（推荐）
+
+1. 把 `DormElectricity.exe` 放在固定文件夹，双击打开。EXE 内含 Python 和查询组件。电脑需要 Microsoft Edge WebView2 常青运行时（x64），Windows 11 通常已预装。提示缺少运行时时可从微软安装。[微软 WebView2 下载](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download-section)
+2. 在 **学号与寝室** 填学号，依次选区域、楼栋、楼层和房间。在 **显示与启动 → 查询模式** 选择 **独立 WebView2（推荐）**，点 **保存设置**。此模式无需安装 Edge 扩展或开启 Edge 后台权限。
+3. 保存后会发起首次查询。若没有开始，点 **立即查询**。在内置窗口的学校登录页自行选择 **微信扫码、账号密码或通行密钥**，用对应的校园账号登录。即使你在普通 Edge 已登录，内置窗口仍需独立验证。找不到 Edge 密码管理器中已有的密钥时，直接选微信或账号密码即可，无需注册新密钥。
+4. 查询成功后，电量卡片显示读数和更新时间，内置窗口隐藏。让桌面程序留在通知区域即可定时更新。学校要求重新验证时，点 **立即查询** 再完成确认。
+
+### 使用普通 Edge 扩展
+
+如果想沿用普通 Edge 个人资料，在 **显示与启动 → 查询模式** 选择 **查询后关闭**、**保留最后窗口** 或 **关窗后台查询**。新配置初始选中 **查询后关闭**，升级会保留原模式。
+
+1. 点 **安装 Edge 扩展**，在用于校园登录的 Edge 个人资料打开 `edge://extensions/`。若出现空白页，点指引的 **复制地址**，回到 Edge 按 Ctrl+L 粘贴并回车。
+2. 开启 **开发人员模式**，点 **加载解压缩的扩展**。在指引中点 **复制目录**，在 Edge 弹出的文件夹选择框中按 Ctrl+L 粘贴并回车，点 **选择文件夹**。选择包含 `manifest.json` 的整个 `%LOCALAPPDATA%\ECNUDormElectricity\extension` 文件夹。管理页应列出 **华东师大宿舍电量**。
+3. 保存学号、寝室和所选模式，点 **立即查询**，按 Edge 或 Windows 的提示确认通行密钥。三种扩展模式的窗口行为见下文。
+
+首次检测到双屏时，程序预选副屏。通知区域图标用简写数字显示电量，鼠标悬停可见完整读数和更新时间。若图标在折叠菜单中，可在 Windows 任务栏设置中打开它。选定显示器上的浮窗紧邻任务栏，显示带小数的完整电量。单击图标或浮窗打开设置，右键可查询或退出。关闭设置窗口后程序继续运行。
+
+## 查询行为
+
+- 每小时按电脑本地时间在 **00、15、30、45 分**发起查询。开机启动和从休眠恢复时会检查当前时段。校园平台本身可能有几分钟延迟。
+- 一次只执行一个查询。独立 WebView2 用自己的隐藏窗口定时查询。扩展模式在 Edge 运行且扩展已启用时优先使用后台标签页。
+- 手动查询先使用所选模式中的已有校园会话。独立窗口由本人选择学校登录方式。普通 Edge 扩展会选中 **通行密钥**、填写学号，再点 **立即登录**，由本人按提示确认。
+- **查询后关闭**（默认）会在成功后关闭临时查询页。**保留最后窗口**会在最后一个窗口只剩查询页时留下等待页，可以将窗口最小化。**关窗后台查询**允许关闭所有普通窗口；定时查询期间会短暂打开最小化窗口，完成后自动关闭，任务栏可能短暂出现 Edge 图标。
+- 查询期间可随时点 **取消查询**，寝室设置和上次成功读数会保留。
+- 程序在本次查询的校园页面中依次点击 **水电缴费 → 用电缴费 → 提示确认**，逐级选择寝室，再点 **查询**，读取 **剩余电量**。
+- 当前支持 **普陀校外公寓 → 同普路1号楼** 的 1 至 7 楼，每层 01、02、03 三间。比如 4 楼对应 1401、1402、1403。其他区域或楼栋会禁用下一项。
+- 查询失败时保留上次成功值和时间。学校要求重新登录时，点 **立即查询** 并完成校园验证，成功后恢复定时查询。切换到新的寝室时清除旧读数。
+
+使用 **关窗后台查询** 时，在桌面程序点 **设置 Edge 后台权限**，亲自在扩展页面点击 **允许后台运行** 并确认。再到 `edge://settings/system` 的“系统和性能”开启 **关闭 Microsoft Edge 后继续运行后台扩展和应用**。启动增强用于加速打开浏览器，后台扩展仍需上述开关。保存桌面设置后可以关窗。从系统托盘完全退出 Edge、退出桌面程序或关机期间会停止自动更新。[微软 Edge 后台模式说明](https://learn.microsoft.com/zh-cn/deployedge/microsoft-edge-policies/backgroundmodeenabled) · [扩展后台权限说明](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/developer-guide/declare-permissions)
+
+## 本地文件
+
+配置与查询状态位于 `%LOCALAPPDATA%\ECNUDormElectricity`，其中包含学号、寝室和最近一次成功读数。独立窗口将网站 Cookie 与缓存保存在其 `WebView2Profile` 子目录，按学号隔离。请将整个资料目录留在本机。普通 Edge 扩展通过当前 Windows 用户的 Native Messaging 宿主联系桌面程序。自启选项使用当前用户的 Run 注册表项。[微软 WebView2 用户数据说明](https://learn.microsoft.com/zh-cn/microsoft-edge/webview2/concepts/user-data-folder)
+
+若移动 EXE，请先从托盘菜单 **退出**，再从新位置打开。启用过自启时，在新位置重新保存自启选项。
+
+**更新 EXE** 时，从通知图标退出旧程序，再在原位置替换并打开新版 EXE。学号、寝室和同一寝室上次成功的读数会保留。使用普通 Edge 扩展时，还需在 `edge://extensions/` 的 **华东师大宿舍电量** 卡片上点 **重新加载**（圆形箭头）。[Edge 本地安装和更新说明](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/getting-started/extension-sideloading)
+
+## 从源码运行或打包
+
+使用 x64 Windows 和含 Tk 的 64 位 CPython 3.11 或 3.12。从源码运行独立 WebView2 时，先用系统的 .NET Framework 4.x 编译器构建宿主。首次构建会从 NuGet 下载脚本中固定版本的 Microsoft.Web.WebView2 SDK。
+
+```powershell
+.\webview_host\build.ps1
+python run.py
+```
+
+在项目根目录运行以下命令，构建单文件 EXE。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements-build.txt
+.\build.ps1
+```
+
+构建结果是 `dist/DormElectricity.exe`。项目已忽略虚拟环境和打包产物，可直接纳入 Git 管理。
+
+| 目录或文件 | 内容 |
+| --- | --- |
+| `dorm_electricity/config.py`、`settings_ui.py` | 寝室规则、配置和设置窗口 |
+| `dorm_electricity/windows.py` | Windows 通知区域图标、多屏浮窗和自启 |
+| `dorm_electricity/desktop.py`、`store.py` | 整刻调度、单实例管理、任务和最后成功读数 |
+| `dorm_electricity/edge.py` | 启动 Edge、注册扩展消息宿主、处理本地消息协议 |
+| `webview_host/` | 独立 WebView2 查询窗口及其构建脚本 |
+| `extension/` | Edge 扩展、学校登录和缴费页的操作逻辑 |
+| `tests/` | 本地协议和模拟网页回归测试 |
+
+在 Windows 上运行本地回归测试。
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+在已构建宿主的 x64 Windows 上，独立模式的端到端测试会启动真实 WebView2，使用临时资料与本地模拟学校页面，检查手动查询、窗口隐藏、后台更新和登录过期。
+
+```powershell
+python -m pip install cryptography
+python tests/webview_flow.py
+```
+
+普通 Edge 扩展的网页回归需要已安装的 Microsoft Edge。以下命令使用临时 Edge 配置、本地模拟网页和虚构数据运行查询流程。
+
+```powershell
+python -m pip install playwright cryptography
+python tests/browser_flow.py
+```
+
+[学校电费网上操作说明](https://eoffice.ecnu.edu.cn/yffsdcz/list.htm) · [Edge Native Messaging 文档](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/developer-guide/native-messaging)
+
+反馈问题或准备贡献代码前，可查看查询与付款的边界、脱敏 Issue 示例、测试命令和未来版本的发布步骤。[项目维护与协作](docs/新电脑安装指南.md#项目维护与协作)
+
+本项目使用 MIT 许可证。发行版随附项目许可证和微软 WebView2 SDK 的许可声明。[查看仓库中的许可证](LICENSE)

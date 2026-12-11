@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edge 后台权限</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { max-width: 33rem; margin: 14vh auto; padding: 0 1.5rem; font: 1rem/1.7 "Microsoft YaHei UI", sans-serif; }
+    h1 { font-size: 1.5rem; }
+    button { padding: .35rem .85rem; font: inherit; }
+  </style>
+</head>
+<body>
+  <h1>Edge 后台权限</h1>
+  <p>允许后台运行后，关闭最后一个窗口也可以保留 Edge 会话，供宿舍电量程序定时查询。请同时在 Edge 的“系统和性能”设置中允许关闭浏览器后继续运行后台扩展和应用。</p>
+  <p id="status" role="status">正在检查权限…</p>
+  <button id="grant" hidden>允许后台运行</button>
+  <button id="revoke" hidden>撤销后台权限</button>
+  <script src="platform.js"></script>
+  <script src="background.js"></script>
+</body>
+</html>

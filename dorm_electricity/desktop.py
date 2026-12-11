@@ -1,0 +1,343 @@
+"""Coordinate quarter-hour refreshes, the settings window and the notification icon."""
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import replace
+from datetime import datetime
+import hashlib
+import json
+import sqlite3
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+from . import edge, store
+from .config import Config, app_dir, load_config, save_config
+from .settings_ui import SettingsWindow
+from .webview_session import WebViewSession
+from .windows import WindowsShell, edge_window_open, enable_dpi_awareness, get_autostart, list_monitors, set_autostart
+
+
+def quarter_slot(timestamp):
+    local = datetime.fromtimestamp(timestamp)
+    return (local.date(), local.hour, local.minute // 15)
+
+
+def query_key(config):
+    fields = json.dumps(config.query_fields(), ensure_ascii=False, sort_keys=True).encode()
+    return hashlib.sha256(fields).hexdigest()
+
+
+class Instance:
+    def __init__(self, background):
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        self.api.CreateEventW.restype = wintypes.HANDLE
+        self.api.SetEvent.argtypes = self.api.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        suffix = hashlib.sha256(str(app_dir()).casefold().encode()).hexdigest()[:16]
+        self.event = self.api.CreateEventW(None, False, False, f"Local\\ECNUDormElectricity-{suffix}")
+        if not self.event:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.existing = ctypes.get_last_error() == 183
+        if self.existing and not background:
+            self.api.SetEvent(self.event)
+
+    def wake_requested(self):
+        return self.api.WaitForSingleObject(self.event, 0) == 0
+
+    def close(self):
+        self.api.CloseHandle(self.event)
+
+
+class Desktop:
+    def __init__(self, root, instance, background, refresh_on_start=True):
+        self.root = root
+        self.instance = instance
+        self.token = None
+        self.launched_at = None
+        self.timer = None
+        self.value = None
+        self.updated = ""
+        self.message = ""
+        self.error = False
+        self.closed = False
+        monitors = list_monitors()
+        try:
+            self.config = load_config()
+        except ValueError as exc:
+            self.config = Config()
+            self.message, self.error = str(exc), True
+        if not self.config.room:
+            secondary = next((monitor.id for monitor in monitors if not monitor.primary), "")
+            self.config = replace(self.config, monitor_id=secondary)
+        self.config = replace(self.config, autostart=get_autostart())
+        self.webview = WebViewSession()
+        self.extension = None if self.config.independent_webview else edge.prepare_bridge()
+        store.clear_jobs()
+        self.paused = store.get_setting(self.pause_key, "")
+        self.ui = SettingsWindow(root, self.config, [(m.id, m.label) for m in monitors],
+                                 on_save=self.save, on_refresh=self.manual, on_cancel=self.cancel, on_install=self.install,
+                                 on_hide=root.withdraw, on_background_settings=self.background_settings)
+        self.shell = WindowsShell(root, self.ui.show, self.manual, self.close)
+        self.shell.set_monitor(self.config.monitor_id)
+        self.slot = quarter_slot(time.time())
+        if self.config.room:
+            cached = store.get_setting("reading", {})
+            if cached.get("room_key") == query_key(self.config):
+                self.value, self.updated = cached["value"], cached["updated"]
+            if self.paused:
+                self.message, self.error = self.paused, True
+        self.render()
+        if not background or not self.config.room:
+            self.ui.show()
+        # In background-only mode the extension picks up jobs on the quarter hour.
+        if self.config.room and refresh_on_start and not self.config.background_query:
+            self.begin(False)
+        self.timer = root.after(650, self.tick)
+
+    def render(self):
+        self.ui.set_status(self.value, self.updated, self.message, busy=bool(self.token), error=self.error)
+        text = "尚无读数" if self.value is None else f"{self.value} 度 · {self.updated}"
+        self.shell.update_reading(self.value, f"宿舍电量 {self.config.room}\n{text}\n{self.message}".strip())
+
+    @property
+    def pause_key(self):
+        return "webview_pause_reason" if self.config.independent_webview else "edge_pause_reason"
+
+    def install(self):
+        if self.extension is None:
+            self.extension = edge.prepare_bridge()
+        created = self.ui.show_installation_guide(self.extension, edge.EXTENSIONS_URL)
+        if not created:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(self.extension))
+            self.message = "扩展目录已复制。请在 Edge 里选择整个扩展文件夹。"
+            self.error = False
+        except tk.TclError:
+            self.message = "请从安装指引中复制扩展目录。"
+            self.error = False
+        try:
+            edge.show_installation()
+        except OSError as exc:
+            self.message, self.error = str(exc), True
+        self.render()
+
+    def background_settings(self):
+        try:
+            edge.show_background_settings()
+        except OSError as exc:
+            self.message, self.error = str(exc), True
+            self.render()
+
+    def save(self, config):
+        different_room = not self.config.room or query_key(config) != query_key(self.config)
+        backend_changed = self.config.independent_webview != config.independent_webview
+        if backend_changed and not config.independent_webview and self.extension is None:
+            self.extension = edge.prepare_bridge()
+        old_startup = get_autostart()
+        set_autostart(config.autostart)
+        try:
+            save_config(config)
+        except OSError:
+            set_autostart(old_startup)
+            raise
+        if different_room or backend_changed:
+            if self.config.student_id != config.student_id or backend_changed:
+                self.webview.close()
+            else:
+                self.webview.idle()
+            store.clear_jobs()
+            self.token = None
+        self.config = config
+        if different_room or backend_changed:
+            self.paused = ""
+            store.set_setting(self.pause_key, "")
+        if different_room:
+            self.value = None
+            self.updated = ""
+            store.set_setting("reading", {})
+        self.shell.set_monitor(config.monitor_id)
+        if different_room or backend_changed:
+            self.message = ("已保存。点“立即查询”，在内置窗口确认校园登录。" if config.independent_webview
+                            else "已保存。安装 Edge 扩展后，点击“立即查询”。")
+            self.error = False
+            if config.independent_webview or store.extension_ready():
+                self.root.after_idle(self.manual)
+        self.render()
+
+    def manual(self):
+        if not self.config.room:
+            self.ui.show()
+            return
+        self.begin(True)
+
+    def cancel(self, *, browser_closed=False):
+        if not self.token:
+            return
+        self.webview.idle()
+        store.clear_jobs()
+        self.token = None
+        self.slot = quarter_slot(time.time())
+        self.message = "Edge 已关闭，本次查询已结束。" if browser_closed else "已取消本次查询。"
+        self.error = False
+        self.render()
+
+    def begin(self, interactive):
+        if self.token or not self.config.room or (self.paused and not interactive):
+            return
+        if not interactive and not self.config.independent_webview and not store.extension_ready():
+            self.message = "请先安装 Edge 扩展，再点击“立即查询”。"
+            self.render()
+            return
+        self.token = store.start_job(self.config, interactive)
+        self.interactive = interactive
+        self.background_only = not interactive and self.config.background_query
+        self.started = time.time()
+        self.browser_missing_since = None
+        self.launched_at = None
+        self.message = "正在打开 Edge，如需登录，请确认通行密钥。" if interactive else "正在等待 Edge 查询…"
+        self.error = False
+        if self.config.independent_webview:
+            self.message = "正在打开内置校园登录窗口…" if interactive else "正在后台查询校园电量…"
+            try:
+                self.webview.begin(self.token, self.config, interactive)
+            except (OSError, ValueError) as exc:
+                self.finish(str(exc), True, pause=True)
+        elif interactive:
+            self.launch()
+        self.render()
+
+    def launch(self):
+        try:
+            edge.launch_query(self.token)
+            self.launched_at = time.time()
+        except OSError as exc:
+            self.finish(str(exc), True, pause=True)
+
+    def finish(self, message, error, pause=False):
+        self.webview.idle()
+        store.clear_jobs()
+        self.token = None
+        self.message, self.error = message, error
+        if pause or not error:
+            self.paused = message if pause else ""
+            store.set_setting(self.pause_key, self.paused)
+        self.render()
+
+    def poll(self, now):
+        job = store.job_state(self.token)
+        if not job:
+            self.finish("查询已中断，请点击“立即查询”重试。", True)
+            return
+        status = job["status"]
+        if self.config.independent_webview and now < job["expires"]:
+            outcome = self.webview.poll()
+            if not outcome:
+                if self.webview.origin:
+                    progress = self.webview.progress()
+                    if progress != self.message:
+                        self.message = progress
+                        self.render()
+                return
+            status, value = outcome
+            if status != "done":
+                self.finish(value, status != "cancelled", pause=status == "login_required")
+                return
+            job["value"] = value
+        if status == "done":
+            self.value = job["value"]
+            self.updated = datetime.now().strftime("%Y-%m-%d %H:%M")
+            store.set_setting("reading", {"room_key": query_key(self.config), "value": self.value,
+                                          "updated": self.updated})
+            self.finish("查询成功，下次将在整刻自动更新。", False)
+        elif status == "error":
+            self.finish(job["value"], True, pause=job["error_code"] == "login_required")
+        elif now >= job["expires"]:
+            self.finish("查询超时。请检查校园缴费页面或通行密钥提示，然后重试。", True)
+        elif status == "pending":
+            if self.background_only:
+                # The background worker wakes on its quarter-hour alarm. If Edge is
+                # unavailable, the next slot can retry without bringing a window up.
+                if now - self.started >= 90 and store.discard_pending(self.token):
+                    self.token = None
+                    self.message = "本次后台查询未被 Edge 接收。请检查后台运行设置，下个整刻将重试。"
+                    self.error = True
+                    self.render()
+                return
+            if self.launched_at is None and now - self.started >= 35:
+                self.launch()
+            elif self.launched_at is not None and now - self.launched_at >= 40:
+                store.set_extension_ready(False)
+                self.finish("Edge 扩展未响应。请在保存通行密钥的个人资料中启用扩展后重试。",
+                            True, pause=True)
+        elif status == "running":
+            # Edge can service a scheduled query with no visible window.
+            if self.interactive and edge_window_open() is False:
+                stamp = time.monotonic()
+                if self.browser_missing_since is None:
+                    self.browser_missing_since = stamp
+                elif stamp - self.browser_missing_since >= 4:
+                    self.cancel(browser_closed=True)
+                    return
+            else:
+                self.browser_missing_since = None
+            if self.message.startswith("正在等待 "):
+                self.message = "正在读取校园缴费页面…"
+                self.render()
+
+    def tick(self):
+        try:
+            if self.instance.wake_requested():
+                self.ui.show()
+            now = time.time()
+            if self.token:
+                self.poll(now)
+            slot = quarter_slot(now)
+            if slot != self.slot:
+                self.slot = slot
+                self.begin(False)
+        except (OSError, sqlite3.Error) as exc:
+            self.message, self.error = f"无法访问本地查询状态：{exc}", True
+            self.render()
+        finally:
+            if not self.closed:
+                self.timer = self.root.after(900 if self.token else 1000, self.tick)
+
+    def close(self):
+        self.closed = True
+        if self.timer:
+            self.root.after_cancel(self.timer)
+        try:
+            self.webview.close()
+            store.clear_jobs()
+        finally:
+            self.shell.close()
+            self.root.destroy()
+
+
+def run(background=False, refresh_on_start=True):
+    try:
+        if edge.use_desktop_session(background):
+            return
+    except OSError as exc:
+        ctypes.windll.user32.MessageBoxW(None, str(exc), "宿舍电量启动失败", 0x10)
+        return
+    instance = Instance(background)
+    try:
+        if instance.existing:
+            return
+        enable_dpi_awareness()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            Desktop(root, instance, background, refresh_on_start)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            messagebox.showerror("宿舍电量启动失败", str(exc), parent=root)
+            root.destroy()
+            return
+        root.mainloop()
+    finally:
+        instance.close()

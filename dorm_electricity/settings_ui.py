@@ -1,0 +1,315 @@
+"""Chinese desktop settings window for the dorm electricity reader."""
+
+import os
+import tkinter as tk
+from collections.abc import Callable, Sequence
+from sqlite3 import Error as DatabaseError
+from tkinter import messagebox, ttk
+
+from .config import AREAS, BUILDINGS, FLOORS, SUPPORTED_AREA, SUPPORTED_BUILDING, Config, rooms_for
+
+
+MODE_HINTS = {
+    "webview": "点“立即查询”，在内置窗口自行选微信、账号密码或通行密钥登录。查询成功后窗口隐藏，普通 Edge 可以完全退出。学校要求重新登录时，再点“立即查询”。",
+    "close": "成功后关闭程序的查询页。若它是最后一页，Edge 窗口也会关闭。",
+    "keep": "只剩查询页时保留一个等待页。可以手动最小化窗口。",
+    "background": "请先授权，再到 edge://settings/system 开启关窗后继续运行后台扩展和应用。无普通窗口时，查询会短暂使用最小化窗口。彻底退出 Edge 或关机后停止更新，登录过期需手动验证。",
+}
+
+
+class SettingsWindow:
+    def __init__(
+        self, root: tk.Tk, config: Config, monitors: Sequence[tuple[str, str]], *,
+        on_save: Callable[[Config], None], on_refresh: Callable[[], None], on_cancel: Callable[[], None],
+        on_install: Callable[[], None], on_hide: Callable[[], None],
+        on_background_settings: Callable[[], None] | None = None,
+    ):
+        self.root = root
+        self._saved = config
+        self._save = on_save
+        self._busy = False
+        self._current_message = ""
+        self._current_error = False
+        self._install_guide = None
+        self.root.title("华东师大 · 宿舍电量")
+        self.root.resizable(True, False)
+        self.root.protocol("WM_DELETE_WINDOW", on_hide)
+
+        self._fields = {
+            k: tk.StringVar(root, getattr(config, k))
+            for k in ("student_id", "area", "building", "floor", "room")
+        }
+        self._autostart = tk.BooleanVar(root, config.autostart)
+        initial_mode = "close"
+        if config.independent_webview:
+            initial_mode = "webview"
+        elif config.keep_edge_open:
+            initial_mode = "keep"
+        elif config.background_query:
+            initial_mode = "background"
+        self._mode = tk.StringVar(root, initial_mode)
+        self._mode_hint = tk.StringVar(root, MODE_HINTS[initial_mode])
+        self._monitor_choices = [("", "仅显示通知区域图标"), *monitors]
+        if config.monitor_id and config.monitor_id not in dict(self._monitor_choices):
+            self._monitor_choices.append((config.monitor_id, "上次选择的显示器（已断开）"))
+        style = ttk.Style(root)
+        style.configure("DormHint.TLabel", foreground="#525e68")
+        style.configure("DormError.TLabel", foreground="#ad3829")
+
+        main = ttk.Frame(root, padding=(18, 14, 18, 12))
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=1)
+
+        card = tk.Frame(main, bg="#174d46", padx=16, pady=10)
+        card.grid(row=0, column=0, sticky="ew")
+        card.columnconfigure(0, weight=1)
+        self._reading_label = tk.StringVar(root)
+        self._reading = tk.StringVar(root, "—")
+        self._time = tk.StringVar(root, "等待首次查询")
+        card_options = {"background": "#174d46", "foreground": "#ebf6f1", "anchor": "w"}
+        tk.Label(card, textvariable=self._reading_label, **card_options).grid(row=0, column=0, sticky="w")
+        reading_row = tk.Frame(card, bg="#174d46")
+        reading_row.grid(row=1, column=0, sticky="w")
+        tk.Label(reading_row, textvariable=self._reading, font=("Segoe UI", 26, "bold"),
+                 **card_options).pack(side="left")
+        tk.Label(reading_row, text="度", **card_options).pack(side="left", anchor="s", pady=7)
+        self._refresh = ttk.Button(card, text="立即查询", command=lambda: on_cancel() if self._busy else on_refresh())
+        self._refresh.grid(row=1, column=1, padx=(18, 0))
+        tk.Label(card, textvariable=self._time, **card_options).grid(row=2, column=0, columnspan=2, sticky="w")
+        self._set_reading_label()
+
+        self._message = tk.StringVar(root)
+        self._status = ttk.Label(main, textvariable=self._message, style="DormHint.TLabel",
+                                 justify="left", wraplength=450)
+        self._status.grid(row=1, column=0, sticky="w", pady=(7, 8))
+
+        tabs = ttk.Notebook(main)
+        tabs.grid(row=2, column=0, sticky="ew")
+        dorm = ttk.Frame(tabs, padding=(12, 10))
+        display = ttk.Frame(tabs, padding=(12, 10))
+        tabs.add(dorm, text="  学号与寝室  ")
+        tabs.add(display, text="  显示与启动  ")
+        dorm.columnconfigure(1, weight=1)
+        display.columnconfigure(0, weight=1)
+
+        self._boxes = {}
+        self._student = ttk.Entry(dorm, textvariable=self._fields["student_id"], width=32)
+        for row, (key, label) in enumerate((
+            ("student_id", "学号"), ("area", "缴费区域"), ("building", "缴费楼栋"),
+            ("floor", "缴费楼层"), ("room", "缴费房间"),
+        )):
+            ttk.Label(dorm, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=3)
+            if key == "student_id":
+                field = self._student
+            else:
+                field = ttk.Combobox(dorm, textvariable=self._fields[key], state="readonly")
+                self._boxes[key] = field
+                field.bind("<<ComboboxSelected>>", lambda _event, key=key: self._select(key))
+            field.grid(row=row, column=1, sticky="ew", pady=3)
+        self._hint = tk.StringVar(root)
+        ttk.Label(dorm, textvariable=self._hint, style="DormHint.TLabel", wraplength=440).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
+
+        ttk.Label(display, text="电量浮窗位置").grid(row=0, column=0, sticky="w", pady=(2, 4))
+        self._monitor = ttk.Combobox(display, state="readonly", values=[
+            label for _, label in self._monitor_choices
+        ])
+        self._monitor.current(next(i for i, (key, _) in enumerate(self._monitor_choices)
+                                   if key == config.monitor_id))
+        self._monitor.grid(row=1, column=0, sticky="ew")
+        self._monitor.bind("<<ComboboxSelected>>", lambda _: self._edited())
+        ttk.Label(display, text="选择显示器后，浮窗会显示在该屏幕的任务栏旁。",
+                  style="DormHint.TLabel", wraplength=440).grid(row=2, column=0, sticky="w", pady=(5, 13))
+        ttk.Checkbutton(display, text="登录 Windows 后自动启动", variable=self._autostart,
+                        command=self._edited).grid(row=3, column=0, sticky="w")
+        ttk.Label(display, text="每小时的 00、15、30、45 分自动查询。", style="DormHint.TLabel").grid(
+            row=4, column=0, sticky="w", pady=(7, 0))
+        ttk.Label(display, text="查询模式").grid(row=5, column=0, sticky="w", pady=(10, 3))
+        modes = ttk.Frame(display)
+        modes.grid(row=6, column=0, sticky="w")
+        choices = (("webview", "独立 WebView2（推荐）"), ("close", "查询后关闭"),
+                   ("keep", "保留最后窗口"), ("background", "关窗后台查询"))
+        for index, (key, label) in enumerate(choices):
+            ttk.Radiobutton(modes, text=label, value=key, variable=self._mode,
+                            command=self._mode_changed).grid(row=index // 2, column=index % 2,
+                                                              sticky="w", padx=(0, 10))
+        ttk.Label(display, textvariable=self._mode_hint, style="DormHint.TLabel", wraplength=390).grid(
+            row=7, column=0, sticky="w", pady=(4, 0))
+        self._background_settings = ttk.Button(display, text="设置 Edge 后台权限", command=on_background_settings)
+        self._background_settings.grid(row=8, column=0, sticky="w", pady=(4, 0))
+        if on_background_settings is None:
+            self._background_settings.state(["disabled"])
+        connect = self._extension_setup = ttk.Frame(main)
+        connect.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        connect.columnconfigure(1, weight=1)
+        self._install_button = ttk.Button(connect, text="安装 Edge 扩展", command=on_install)
+        self._install_button.grid(row=0, column=0, sticky="w")
+        ttk.Label(connect, text="此模式使用普通 Edge。首次使用时，请在校园登录所用的个人资料中加载扩展。",
+                  style="DormHint.TLabel", wraplength=285).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ttk.Separator(main).grid(row=4, column=0, sticky="ew", pady=(12, 9))
+        actions = ttk.Frame(main)
+        actions.grid(row=5, column=0, sticky="ew")
+        actions.columnconfigure(0, weight=1)
+        self._notice = tk.StringVar(root)
+        ttk.Label(actions, textvariable=self._notice, style="DormHint.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Button(actions, text="隐藏窗口", command=on_hide).grid(row=0, column=1, padx=(0, 6))
+        self._save_button = ttk.Button(actions, text="保存设置", command=self._submit)
+        self._save_button.grid(row=0, column=2)
+        self._fields["student_id"].trace_add("write", lambda *_: self._edited())
+        self._update_dorm()
+        self._mode_changed()
+        self.set_status()
+        self.root.update_idletasks()
+        self.root.minsize(self.root.winfo_reqwidth(), 1)
+
+    def _set_reading_label(self):
+        self._reading_label.set(f"剩余电量  ·  {self._saved.building} {self._saved.room}"
+                                if self._saved.room else "剩余电量")
+
+    def _update_dorm(self):
+        area = self._fields["area"].get()
+        building = self._fields["building"].get()
+        floor = self._fields["floor"].get()
+        building_choices = BUILDINGS if area == SUPPORTED_AREA else ()
+        floor_choices = FLOORS if building in building_choices and building == SUPPORTED_BUILDING else ()
+        room_choices = rooms_for(floor) if floor in floor_choices else ()
+        for key, choices in (("area", AREAS), ("building", building_choices),
+                             ("floor", floor_choices), ("room", room_choices)):
+            self._boxes[key].configure(values=choices, state="readonly" if choices else "disabled")
+        if area and area != SUPPORTED_AREA:
+            hint = "该区域暂未开放查询。当前版本支持普陀校外公寓。"
+        elif building and building != SUPPORTED_BUILDING:
+            hint = "该楼栋暂未开放查询。请选择同普路1号楼。"
+        else:
+            hint = "当前版本支持普陀校外公寓 · 同普路1号楼。"
+        self._hint.set(hint)
+
+    def _select(self, key):
+        levels = ("area", "building", "floor", "room")
+        for child in levels[levels.index(key) + 1:]:
+            self._fields[child].set("")
+        self._update_dorm()
+        self._edited()
+
+    def _draft(self) -> Config:
+        fields = {key: value.get().strip() for key, value in self._fields.items()}
+        mode = self._mode.get()
+        return Config(**fields, monitor_id=self._monitor_choices[self._monitor.current()][0],
+                      autostart=self._autostart.get(), keep_edge_open=mode == "keep",
+                      background_query=mode == "background", independent_webview=mode == "webview")
+
+    def _mode_changed(self):
+        mode = self._mode.get()
+        self._mode_hint.set(MODE_HINTS[mode])
+        if mode == "webview":
+            self._extension_setup.grid_remove()
+            if self._install_guide is not None and self._install_guide.winfo_exists():
+                self._install_guide.destroy()
+        else:
+            self._extension_setup.grid()
+        if mode == "background":
+            self._background_settings.grid()
+        else:
+            self._background_settings.grid_remove()
+        self._edited()
+
+    def _edited(self):
+        draft = self._draft()
+        dirty = draft != self._saved
+        self._notice.set("有未保存的更改" if dirty else "")
+        changing_browser = draft.independent_webview != self._saved.independent_webview and not self._busy
+        if changing_browser:
+            self._message.set("保存设置后，将使用所选模式查询。")
+        else:
+            default = "等待自动查询" if self._saved.room else "请填写学号、选择寝室，在“显示与启动”选择查询模式后保存。"
+            self._message.set(self._current_message or default)
+        self._status.configure(style="DormError.TLabel" if self._current_error and not changing_browser else "DormHint.TLabel")
+        self._save_button.state(["!disabled"] if dirty else ["disabled"])
+        self._refresh.state(["disabled"] if not self._busy and (dirty or not self._saved.room) else ["!disabled"])
+
+    def _submit(self):
+        draft = self._draft()
+        try:
+            draft.validate()
+            self._save(draft)
+        except (OSError, ValueError, RuntimeError, DatabaseError) as exc:
+            messagebox.showerror("无法保存设置", str(exc), parent=self.root)
+            return
+        self._saved = draft
+        self._set_reading_label()
+        self._edited()
+        self._notice.set("设置已保存")
+
+    def set_status(self, value=None, updated_at="", message="", busy=False, error=False):
+        self._busy = busy
+        self._current_message = message
+        self._current_error = error
+        self._reading.set("—" if value is None else str(value))
+        self._time.set(f"上次更新  {updated_at}" if updated_at else "等待首次查询")
+        self._refresh.configure(text="取消查询" if busy else "立即查询")
+        self._edited()
+
+    def show_installation_guide(self, extension, extensions_url) -> bool:
+        if self._mode.get() == "webview":
+            return False
+        if self._install_guide is not None and self._install_guide.winfo_exists():
+            self._install_guide.deiconify()
+            self._install_guide.lift()
+            return False
+        guide = self._install_guide = tk.Toplevel(self.root)
+        guide.title("安装 Edge 扩展")
+        guide.transient(self.root)
+        guide.resizable(False, False)
+        panel = ttk.Frame(guide, padding=16)
+        panel.pack(fill="both", expand=True)
+        status = tk.StringVar(guide)
+
+        def copy(text, caption):
+            try:
+                guide.clipboard_clear()
+                guide.clipboard_append(text)
+                status.set(f"{caption}已复制")
+            except tk.TclError:
+                status.set("剪贴板正忙，可在输入框中选中文本后按 Ctrl+C。")
+
+        def copy_row(row, text, caption):
+            field = ttk.Entry(panel, width=46)
+            field.insert(0, text)
+            field.configure(state="readonly")
+            field.grid(row=row, column=0, sticky="ew", pady=(4, 8))
+            ttk.Button(panel, text=f"复制{caption}", command=lambda: copy(text, caption)).grid(
+                row=row, column=1, padx=(8, 0), pady=(4, 8))
+
+        def instruction(row, text):
+            ttk.Label(panel, text=text, wraplength=450, justify="left").grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(3, 0))
+
+        def open_folder():
+            try:
+                os.startfile(extension)
+            except OSError as exc:
+                status.set(f"无法打开文件夹：{exc.strerror or exc}")
+
+        instruction(0, "1. 在用于校园登录的 Edge 个人资料中打开扩展管理页。若页面空白，请点“复制地址”，在地址栏中粘贴并回车。")
+        copy_row(1, extensions_url, "地址")
+        instruction(2, "2. 打开“开发人员模式”，点击“加载解压缩的扩展”。")
+        instruction(3, "3. 点“复制目录”，在 Edge 弹出的文件夹选择框中按 Ctrl+L，粘贴并回车，再点“选择文件夹”确认整个扩展文件夹。")
+        copy_row(4, str(extension), "目录")
+        instruction(5, "4. 看到“华东师大宿舍电量”后，回到桌面程序保存寝室设置，点击“立即查询”。")
+        ttk.Separator(panel).grid(row=6, column=0, columnspan=2, sticky="ew", pady=(12, 8))
+        actions = ttk.Frame(panel)
+        actions.grid(row=7, column=0, columnspan=2, sticky="ew")
+        actions.columnconfigure(0, weight=1)
+        ttk.Label(actions, textvariable=status, style="DormHint.TLabel", wraplength=220).grid(
+            row=0, column=0, sticky="w")
+        ttk.Button(actions, text="查看文件夹", command=open_folder).grid(row=0, column=1, padx=(0, 6))
+        ttk.Button(actions, text="关闭", command=guide.destroy).grid(row=0, column=2)
+        guide.update_idletasks()
+        return True
+
+    def show(self):
+        self.root.deiconify()
+        self.root.lift()
+        if not self._saved.student_id:
+            self._student.focus_set()
