@@ -1,8 +1,10 @@
-# 华东师大宿舍电量
+# 华东师大宿舍电量 · ECNU Dorm Electricity
 
-一个 Windows 桌面小程序，每小时四次查询校园缴费平台，在系统通知区域或副屏任务栏旁显示宿舍剩余电量。使用独立 WebView2 时，可以完全退出日常使用的 Edge。
+在 Windows 任务栏旁查看宿舍还剩多少度电。程序每 15 分钟向华东师大校园缴费平台查询一次，在系统托盘显示读数，也可以把带小数的电量放在副屏任务栏旁。选择独立 WebView2 模式后，日常使用的 Edge 完全退出也能自动更新。
 
-新电脑上如何登录学校、确认查询成功、设置副屏或开机自启，见[新电脑安装指南](docs/新电脑安装指南.md)。
+**[下载 v0.2.0 Demo（Windows x64）](https://github.com/Qi-yuuu/dorm-electricity/releases/download/v0.2.0/DormElectricity.exe)** · [发行说明与校验文件](https://github.com/Qi-yuuu/dorm-electricity/releases/tag/v0.2.0) · [新电脑安装指南](docs/新电脑安装指南.md) · [MIT 许可证](LICENSE)
+
+当前 Demo 支持 **普陀校外公寓 → 同普路1号楼**，覆盖 1 至 7 楼，每层 01、02、03 三间。程序只查询剩余电量。首次使用和学校登录过期时，请在校园登录窗口完成验证。
 
 ## 第一次使用 · 独立 WebView2（推荐）
 
@@ -29,7 +31,7 @@
 - **查询后关闭**（默认）会在成功后关闭临时查询页。**保留最后窗口**会在最后一个窗口只剩查询页时留下等待页，可以将窗口最小化。**关窗后台查询**允许关闭所有普通窗口；定时查询期间会短暂打开最小化窗口，完成后自动关闭，任务栏可能短暂出现 Edge 图标。
 - 查询期间可随时点 **取消查询**，寝室设置和上次成功读数会保留。
 - 程序在本次查询的校园页面中依次点击 **水电缴费 → 用电缴费 → 提示确认**，逐级选择寝室，再点 **查询**，读取 **剩余电量**。
-- 当前支持 **普陀校外公寓 → 同普路1号楼** 的 1 至 7 楼，每层 01、02、03 三间。比如 4 楼对应 1401、1402、1403。其他区域或楼栋会禁用下一项。
+- 寝室选项随楼层联动，比如 4 楼对应 1401、1402、1403。选择尚未支持的区域或楼栋时，下一级选项会变灰。
 - 查询失败时保留上次成功值和时间。学校要求重新登录时，点 **立即查询** 并完成校园验证，成功后恢复定时查询。切换到新的寝室时清除旧读数。
 
 使用 **关窗后台查询** 时，在桌面程序点 **设置 Edge 后台权限**，亲自在扩展页面点击 **允许后台运行** 并确认。再到 `edge://settings/system` 的“系统和性能”开启 **关闭 Microsoft Edge 后继续运行后台扩展和应用**。启动增强用于加速打开浏览器，后台扩展仍需上述开关。保存桌面设置后可以关窗。从系统托盘完全退出 Edge、退出桌面程序或关机期间会停止自动更新。[微软 Edge 后台模式说明](https://learn.microsoft.com/zh-cn/deployedge/microsoft-edge-policies/backgroundmodeenabled) · [扩展后台权限说明](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/developer-guide/declare-permissions)
@@ -41,6 +43,16 @@
 若移动 EXE，请先从托盘菜单 **退出**，再从新位置打开。启用过自启时，在新位置重新保存自启选项。
 
 **更新 EXE** 时，从通知图标退出旧程序，再在原位置替换并打开新版 EXE。学号、寝室和同一寝室上次成功的读数会保留。使用普通 Edge 扩展时，还需在 `edge://extensions/` 的 **华东师大宿舍电量** 卡片上点 **重新加载**（圆形箭头）。[Edge 本地安装和更新说明](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/getting-started/extension-sideloading)
+
+## 开发语言与技术栈
+
+| 语言 | 负责的功能 |
+| --- | --- |
+| Python | 用 Tkinter 构建设置窗口，调用 Windows API 显示托盘图标和多屏浮窗，用 SQLite 保存查询状态和上次读数，按整刻调度查询 |
+| C# | 用 WinForms 承载独立的 WebView2 窗口，管理校园登录会话和学校页面提示 |
+| JavaScript | 在 WebView2 和 Edge 扩展中操作校园页面，逐级选择寝室，读取剩余电量 |
+| HTML | 展示 Edge 扩展的权限设置、查询等待和登录提示页面 |
+| PowerShell | 编译 WebView2 宿主，调用 PyInstaller 打包单文件 EXE |
 
 ## 从源码运行或打包
 
@@ -93,6 +105,6 @@ python tests/browser_flow.py
 
 [学校电费网上操作说明](https://eoffice.ecnu.edu.cn/yffsdcz/list.htm) · [Edge Native Messaging 文档](https://learn.microsoft.com/zh-cn/microsoft-edge/extensions/developer-guide/native-messaging)
 
-反馈问题或准备贡献代码前，可查看查询与付款的边界、脱敏 Issue 示例、测试命令和未来版本的发布步骤。[项目维护与协作](docs/新电脑安装指南.md#项目维护与协作)
+反馈问题或准备贡献代码前，可查看查询与付款的边界、脱敏 Issue 示例、测试命令和版本发布步骤。[项目维护与协作](docs/新电脑安装指南.md#项目维护与协作)
 
 本项目使用 MIT 许可证。发行版随附项目许可证和微软 WebView2 SDK 的许可声明。[查看仓库中的许可证](LICENSE)
