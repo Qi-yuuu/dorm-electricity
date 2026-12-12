@@ -31,6 +31,8 @@ namespace DormElectricity {
         private const string Portal = "https://epay.ecnu.edu.cn";
         private const string Sso = "https://sso.ecnu.edu.cn";
         private const string StartPage = Portal + "/epaycas/";
+        private static readonly string DelayNotice =
+            "友情提醒：购电（水）会有数分钟到一小时不等的到账延迟，请关注房间剩余电（水）量，提前购买。".Normalize(NormalizationForm.FormKC);
         private const string MissingRuntime = "无法启动独立登录窗口，请安装或修复 Microsoft Edge WebView2 Runtime。";
         private readonly string profile;
         private readonly WebView2 view = new WebView2();
@@ -353,6 +355,12 @@ namespace DormElectricity {
             }
             if (!armed) {
                 ExplainAndStop(e, canRead, context + "要求额外确认，本次查询已停止。");
+                return;
+            }
+            // The entry reminder mentions purchasing twice. Allow only the
+            // complete notice, before applying the general transaction filter.
+            if (Regex.Replace(text, @"\s+", "") == DelayNotice) {
+                e.Accept();
                 return;
             }
             bool action = financial || Regex.IsMatch(text, @"支付|付款|购买|购电|买电|销户|注销|开通|授权|续费|退费|退款|转[账帐]|划款|汇款|代扣|消费|密码|充值码|(?:确认|确定|是否|立即|提交|办理|同意|前往).{0,16}(?:充值|缴费)");

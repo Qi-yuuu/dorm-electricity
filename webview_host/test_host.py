@@ -24,6 +24,7 @@ from cryptography.x509.oid import NameOID
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = "https://epay.ecnu.edu.cn"
 SSO = "https://sso.ecnu.edu.cn"
+DELAY_NOTICE = "友情提醒：购电（水）会有数分钟到一小时不等的到账延迟，请关注房间剩余电（水）量，提前购买。"
 
 
 def certificate(directory):
@@ -181,6 +182,11 @@ def check(directory, inspect_notice=None):
             dialog("alert", "系统异常，请稍后再试。", succeeds=False)
             dialog("alert", educational, armed=False, succeeds=False)
             dialog("confirm", "请核对房间信息")
+            dialog("confirm", DELAY_NOTICE)
+            dialog("confirm", DELAY_NOTICE.replace("：", ":\n").replace("（水）", "(水)"))
+            dialog("confirm", DELAY_NOTICE, armed=False, succeeds=False)
+            dialog("confirm", DELAY_NOTICE + "立即购电？", succeeds=False)
+            dialog("confirm", DELAY_NOTICE + "确认支付 50 元？", succeeds=False)
             dialog("confirm", financial, succeeds=False)
             dialog("confirm", unknown, succeeds=False)
             if inspect_notice is not None:

@@ -25,7 +25,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS.parent))
 from dorm_electricity.config import Config, app_dir
 from dorm_electricity.webview_session import WebViewSession
-from webview_host.test_host import certificate
+from webview_host.test_host import DELAY_NOTICE, certificate
 
 
 HOSTS = ("epay.ecnu.edu.cn", "sso.ecnu.edu.cn")
@@ -36,6 +36,7 @@ STEPS = ["utilities", "electricity", "confirmed", "area=普陀校外公寓", "bu
 @contextmanager
 def local_school(directory):
     fixture = (TESTS / "portal_fixture.html").read_text(encoding="utf-8").replace("MOCK_LAYOUT", "bootstrap")
+    fixture = fixture.replace("请核对房间信息", DELAY_NOTICE)
     fixture = fixture.replace('console.log("fixture:" + event)', """{
         const steps = (window.fixtureSteps ||= []);
         steps.push(event);
