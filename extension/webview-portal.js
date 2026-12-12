@@ -20,7 +20,7 @@ function startWebViewPortal(job, post) {
     const data = event.data;
     if (!pending || data?.token !== job.token || data.document !== job.document ||
         data.request !== pending.request || typeof data.ok !== "boolean") return;
-    pending.complete(data.ok);
+    pending.complete(data.ok, data.path);
   }
   function leave() {
     active = false;
@@ -32,14 +32,16 @@ function startWebViewPortal(job, post) {
     if (message.type === "context") return Promise.resolve({...job, ok: true});
     return new Promise((resolve, reject) => {
       request++;
+      // An options reply comes from the user's next choice in the desktop UI.
+      const selecting = message.type === "options";
       const timer = setTimeout(() => {
         pending = null;
         reject(new Error("查询窗口未收到桌面程序的确认。"));
-      }, 15000);
-      pending = {request, complete(ok) {
+      }, selecting ? 360000 : 15000);
+      pending = {request, complete(ok, path) {
         clearTimeout(timer);
         pending = null;
-        resolve({ok});
+        resolve(selecting ? {ok, path} : {ok});
       }};
       try {
         post({...message, token: job.token, document: job.document, request});

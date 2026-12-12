@@ -174,6 +174,38 @@ def check(directory, inspect_notice=None):
             assert expect("login_required")["token"] == "third"
             send("idle", token="third")
             mode = "portal"
+            # The option message is scoped to a manual catalog session. A
+            # delayed ACK selects the next parent; no query action is allowed.
+            send("start", token="catalog", interactive=True, catalog=True)
+            doc = expect("document")["document"]
+            send("eval", token="catalog", document=doc, script="""
+                const send = data => post({token:'catalog', ...data});
+                chrome.webview.addEventListener('message', ({data}) => {
+                    if (!data.ok) return;
+                    if (data.request === 1) {
+                        send({request:2, type:'phase', phase:'read'});
+                        send({request:3, type:'result', value:'42'});
+                        send({request:4, type:'options', path:[], options:['乙','甲'], other:'discard'});
+                    } else if (data.request === 4) {
+                        send({request:5, type:'options', path:data.path, options:['南楼', '东楼']});
+                    } else if (data.request === 5) {
+                        send({request:6, type:'options', path:data.path, options:['重复','重复']});
+                    }
+                });
+                send({request:1, type:'phase', phase:'form'});
+            """)
+            assert expect("message")["data"]["phase"] == "form"
+            send("reply", token="catalog", document=doc, request=1, ok=True)
+            catalog = expect("message")["data"]
+            assert catalog["request"] == 4 and catalog["path"] == [] and catalog["options"] == ["乙", "甲"]
+            assert "other" not in catalog
+            send("reply", token="catalog", document=doc, request=4, ok=True, path=["乙"])
+            buildings = expect("message")["data"]
+            assert buildings["path"] == ["乙"] and buildings["options"] == ["南楼", "东楼"]
+            send("reply", token="catalog", document=doc, request=5, ok=True, path=["乙", "南楼"])
+            assert expect("error")["token"] == "catalog"
+            send("idle", token="catalog")
+            print("PASS: catalog-only IPC, ordered option lists, deferred parent path, duplicate rejection.")
             educational = "校园缴费支持多种支付方式，充值后可再次查看。"
             unknown = "请阅读校内服务说明后继续。"
             financial = "请核对房间并确认支付 50 元。"

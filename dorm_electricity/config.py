@@ -2,26 +2,26 @@
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
-AREAS = ("剑川路公寓", "虹梅南路公寓", "普陀校外公寓", "普陀校内宿舍")
-SUPPORTED_AREA = "普陀校外公寓"
-BUILDINGS = (
-    *(f"同普路{number}号楼" for number in (1, 2, 6, 7, 8, 9, 10, 12)),
-    "白玉路学生公寓",
-    "同普路4号楼",
-)
-SUPPORTED_BUILDING = "同普路1号楼"
-FLOORS = tuple(str(i) for i in range(1, 8))
+DORM_FIELDS = ("area", "building", "floor", "room")
 
 
-def rooms_for(floor: str) -> tuple[str, ...]:
-    if floor not in FLOORS:
-        return ()
-    return tuple(f"1{floor}0{number}" for number in (1, 2, 3))
+def valid_dorm_label(label) -> bool:
+    return (isinstance(label, str) and 1 <= len(label) <= 80 and label.strip() == label
+            and not re.search(r"[\x00-\x1f\x7f-\x9f]", label)
+            and not re.fullmatch(r"请选择.*|[-—]+|选择(?:缴费)?(?:区域|楼栋|楼层|房间)|正在加载.*|加载中.*|暂无数据",
+                                 "".join(label.split())))
+
+
+def validate_student(student_id: str) -> None:
+    if (not isinstance(student_id, str) or not student_id or len(student_id) > 80
+            or not student_id.isprintable() or any(c.isspace() for c in student_id)):
+        raise ValueError("请输入学号，学号中不能有空格。")
 
 
 @dataclass(frozen=True)
@@ -38,12 +38,11 @@ class Config:
     independent_webview: bool = False
 
     def validate(self) -> None:
-        if not self.student_id.strip() or any(c.isspace() for c in self.student_id):
-            raise ValueError("请输入学号，学号中不能有空格。")
-        if self.area != SUPPORTED_AREA or self.building != SUPPORTED_BUILDING:
-            raise ValueError("当前版本支持普陀校外公寓的同普路1号楼。")
-        if self.room not in rooms_for(self.floor):
-            raise ValueError("请选择楼层及对应房间。")
+        validate_student(self.student_id)
+        # Persist the site's display labels verbatim. The live form verifies
+        # their relationship again before a query, even for old settings.
+        if not all(valid_dorm_label(getattr(self, key)) for key in DORM_FIELDS):
+            raise ValueError("请从学校加载并依次选择区域、楼栋、楼层和房间。")
         modes = (self.keep_edge_open, self.background_query, self.independent_webview)
         if not all(isinstance(mode, bool) for mode in modes):
             raise ValueError("查询模式的设置值无效。")
@@ -52,7 +51,7 @@ class Config:
 
     def query_fields(self) -> dict[str, str]:
         self.validate()
-        return {key: getattr(self, key) for key in ("student_id", "area", "building", "floor", "room")}
+        return {key: getattr(self, key) for key in ("student_id", *DORM_FIELDS)}
 
 
 def app_dir() -> Path:

@@ -6,13 +6,14 @@ from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
+import secrets
 import sqlite3
 import time
 import tkinter as tk
 from tkinter import messagebox
 
 from . import edge, store
-from .config import Config, app_dir, load_config, save_config
+from .config import Config, app_dir, load_config, save_config, validate_student
 from .settings_ui import SettingsWindow
 from .webview_session import WebViewSession
 from .windows import WindowsShell, edge_window_open, enable_dpi_awareness, get_autostart, list_monitors, set_autostart
@@ -55,6 +56,7 @@ class Desktop:
         self.root = root
         self.instance = instance
         self.token = None
+        self.catalog_deadline = None
         self.launched_at = None
         self.timer = None
         self.value = None
@@ -68,9 +70,11 @@ class Desktop:
         except ValueError as exc:
             self.config = Config()
             self.message, self.error = str(exc), True
-        if not self.config.room and monitors:
-            preferred = next((m for m in monitors if not m.primary), monitors[0])
-            self.config = replace(self.config, monitor_id=preferred.id)
+        if not self.config.room:
+            self.config = replace(self.config, independent_webview=True)
+            if monitors:
+                preferred = next((m for m in monitors if not m.primary), monitors[0])
+                self.config = replace(self.config, monitor_id=preferred.id)
         self.config = replace(self.config, autostart=get_autostart())
         self.webview = WebViewSession()
         self.extension = None if self.config.independent_webview else edge.prepare_bridge()
@@ -78,7 +82,8 @@ class Desktop:
         self.paused = store.get_setting(self.pause_key, "")
         self.ui = SettingsWindow(root, self.config, [(m.id, m.label) for m in monitors],
                                  on_save=self.save, on_refresh=self.manual, on_cancel=self.cancel, on_install=self.install,
-                                 on_hide=root.withdraw, on_background_settings=self.background_settings)
+                                 on_hide=root.withdraw, on_background_settings=self.background_settings,
+                                 on_catalog=self.load_catalog, on_options=self.request_options)
         self.shell = WindowsShell(root, self.ui.show, self.manual, self.close)
         self.shell.set_monitor(self.config.monitor_id)
         self.slot = quarter_slot(time.time())
@@ -132,6 +137,66 @@ class Desktop:
             self.message, self.error = str(exc), True
             self.render()
 
+    def load_catalog(self, student_id):
+        # Listing is a separate interactive session, never a claimable Edge
+        # job. No balance, pause reason or saved selection changes here.
+        if self.token or self.catalog_deadline is not None:
+            self.ui.end_catalog()
+            return
+        try:
+            validate_student(student_id)
+            self.webview.begin_catalog(secrets.token_hex(16), student_id)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.stop_catalog(str(exc), error=True)
+            return
+        self.catalog_deadline = time.monotonic() + 300
+        self.message, self.error = "正在加载寝室列表。如需登录，请在内置窗口完成验证。", False
+        self.render()
+
+    def request_options(self, path):
+        if self.catalog_deadline is None:
+            return
+        try:
+            self.webview.request_options(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.stop_catalog(str(exc), error=True)
+            return
+        self.catalog_deadline = time.monotonic() + 45
+
+    def poll_catalog(self):
+        if time.monotonic() >= self.catalog_deadline:
+            self.stop_catalog("选择寝室已超时。请重新从学校加载。", error=True)
+            return
+        outcome = self.webview.poll()
+        if not outcome:
+            return
+        status, data = outcome
+        if status == "options":
+            path, options = data
+            if not self.ui.show_options(path, options):
+                self.stop_catalog("学校选项与当前选择不一致，请重新加载。", error=True)
+                return
+            self.catalog_deadline = time.monotonic() + 300
+            self.message = "已连接校园平台。保存后才会切换寝室。"
+            self.render()
+        elif status == "cancelled":
+            self.stop_catalog("已取消选择，原寝室设置未变。")
+        else:
+            self.stop_catalog(data if status == "error" else "读取寝室列表失败，请重新加载。", error=True)
+
+    def stop_catalog(self, message, *, error=False):
+        self.release_browser(self.config)
+        self.catalog_deadline = None
+        self.ui.end_catalog()
+        self.message, self.error = message, error
+        self.render()
+
+    def release_browser(self, config):
+        if config.independent_webview and self.webview.uses_account(config.student_id):
+            self.webview.idle()
+        else:
+            self.webview.close()
+
     def save(self, config):
         different_room = not self.config.room or query_key(config) != query_key(self.config)
         backend_changed = self.config.independent_webview != config.independent_webview
@@ -144,11 +209,12 @@ class Desktop:
         except OSError:
             set_autostart(old_startup)
             raise
+        if self.catalog_deadline is not None or different_room or backend_changed:
+            self.release_browser(config)
+        if self.catalog_deadline is not None:
+            self.catalog_deadline = None
+            self.message, self.error = self.paused or "设置已保存。", bool(self.paused)
         if different_room or backend_changed:
-            if self.config.student_id != config.student_id or backend_changed:
-                self.webview.close()
-            else:
-                self.webview.idle()
             store.clear_jobs()
             self.token = None
         self.config = config
@@ -175,6 +241,9 @@ class Desktop:
         self.begin(True)
 
     def cancel(self, *, browser_closed=False):
+        if self.catalog_deadline is not None:
+            self.stop_catalog("已取消选择，原寝室设置未变。")
+            return
         if not self.token:
             return
         self.webview.idle()
@@ -186,7 +255,7 @@ class Desktop:
         self.render()
 
     def begin(self, interactive):
-        if self.token or not self.config.room or (self.paused and not interactive):
+        if self.catalog_deadline is not None or self.token or not self.config.room or (self.paused and not interactive):
             return
         if not interactive and not self.config.independent_webview and not store.extension_ready():
             self.message = "请先安装 Edge 扩展，再点击“立即查询”。"
@@ -293,7 +362,9 @@ class Desktop:
             if self.instance.wake_requested():
                 self.ui.show()
             now = time.time()
-            if self.token:
+            if self.catalog_deadline is not None:
+                self.poll_catalog()
+            elif self.token:
                 self.poll(now)
             slot = quarter_slot(now)
             if slot != self.slot:
@@ -304,7 +375,8 @@ class Desktop:
             self.render()
         finally:
             if not self.closed:
-                self.timer = self.root.after(900 if self.token else 1000, self.tick)
+                interval = 150 if self.catalog_deadline is not None else (900 if self.token else 1000)
+                self.timer = self.root.after(interval, self.tick)
 
     def close(self):
         self.closed = True

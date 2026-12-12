@@ -24,9 +24,9 @@ CONFIG = {"student_id": "000000", "area": "普陀校外公寓", "building": "同
           "floor": "4", "room": "1403"}
 
 
-def inject(page, *, phase="entry", interactive=True, document=DOCUMENT):
-    script = make_script(token=TOKEN, document=document, config=CONFIG, phase=phase,
-                         login_clicked=False, interactive=interactive)
+def inject(page, *, phase="entry", interactive=True, document=DOCUMENT, config=CONFIG, catalog=False):
+    script = make_script(token=TOKEN, document=document, config={} if catalog else config, phase=phase,
+                         login_clicked=False, interactive=interactive, catalog=catalog)
     page.evaluate("(function(post){" + script + "})(data => window.sent.push(data))")
 
 
@@ -77,6 +77,83 @@ def navigation_flow(context, page, fixture):
     reading = message(page, 1, "result", "last")
     assert reading["value"] == "17.25"
     reply(page, reading)
+
+
+def catalog_flow(context, page, events):
+    url = PORTAL + "catalog"
+    html = """<button onclick="this.hidden=true; nextStep.hidden=false">水电缴费</button>
+        <button id="nextStep" hidden onclick="this.hidden=true; dorm.hidden=false">用电缴费</button>
+        <button onclick="console.log('wrong query')">查询</button>
+        <iframe id="dorm" hidden src="options"></iframe>"""
+    context.route(url, lambda r: r.fulfill(content_type="text/html; charset=utf-8", body=html))
+    context.route(PORTAL + "options", lambda r: r.fulfill(content_type="text/html; charset=utf-8",
+                                                         path=TESTS / "catalog_fixture.html"))
+    page.goto(url)
+    events.clear()
+    inject(page, catalog=True)
+    for number, phase in enumerate(("type", "form"), 1):
+        step = message(page, number, "phase")
+        assert step["phase"] == phase
+        reply(page, step)
+    step = message(page, 3, "options")
+    assert step["path"] == [] and step["options"] == ["北区", "南区"]
+    reply(page, step, request=100, path=["北区"])  # Ignore a stale desktop response.
+    for number, (path, options) in enumerate((
+        (["南区"], ["一号楼", "三号楼乙", "二号楼"]),
+        (["南区", "一号楼"], ["B1", "一层", "阁楼"]),
+        (["南区", "一号楼", "B1"], ["001室", "001", "020A"]),
+        (["南区", "一号楼", "阁楼"], ["A-01", "A-03"]),
+        (["北区"], ["一号楼", "旧楼"]),
+    ), 4):
+        reply(page, step, path=path)
+        step = message(page, number, "options")
+        assert step["path"] == path and step["options"] == options, step
+    reply(page, step, ok=False)
+    assert page.evaluate("window.sent.length") == 8 and not events, events
+
+    # Select a non-default building while the school is still fetching floors
+    # for the district's default building. Those old floors must not be sent.
+    page.goto(url)
+    page.evaluate("dorm.hidden = false")
+    inject(page, catalog=True, phase="form")
+    reply(page, message(page, 1, "options"), path=["南区"])
+    reply(page, message(page, 2, "options"), path=["南区", "三号楼乙"])
+    floors = message(page, 3, "options")
+    assert floors["options"] == ["底层", "二层"] and not events, floors
+    reply(page, floors, ok=False)
+
+    # Duplicate, malformed and oversized option lists must never reach the host.
+    for labels in (["南区"], ["A" * 81], [str(n) for n in range(255)]):
+        page.goto(url)
+        page.evaluate("""labels => {
+            dorm.hidden = false;
+            const select = dorm.contentDocument.querySelector("select");
+            for (const label of labels) select.add(new Option(label, 'new'));
+        }""", labels)
+        inject(page, catalog=True, phase="form")
+        error = message(page, 1, "error")
+        assert "选项" in error["message"] and not events
+        reply(page, error)
+
+    # The first room on each branch is "001室". Select "001" exactly, then
+    # verify that the query uses the new branch's actual option value.
+    config = dict(CONFIG, area="南区", building="一号楼", floor="B1", room="001")
+    for change_under_ack in (True, False):
+        page.goto(url)
+        page.evaluate("dorm.hidden = false")
+        inject(page, config=config, phase="form")
+        request = message(page, 1, "phase")
+        assert request["phase"] == "read"
+        if change_under_ack:
+            page.evaluate("dorm.contentDocument.querySelector('#elcroom').selectedIndex = 2")
+        reply(page, request)
+        response = message(page, 2, "error" if change_under_ack else "result")
+        if change_under_ack:
+            assert "选择发生变化" in response["message"] and not events
+        else:
+            assert response["value"] == "12.5" and events == ["catalog:query:new-1"], events
+        reply(page, response)
+    print("PASS: interactive four-level options, stale branch isolation, no catalog queries, exact room checks.")
 
 
 def run():
@@ -154,6 +231,7 @@ def run():
             assert not any("submit" in item or "password-id-changed" in item for item in events), events
             # Simulate the school redirect after any successful login.
             navigation_flow(context, page, fixture)
+            catalog_flow(context, page, events)
             page.goto("data:text/html,<button>查询</button>")
             inject(page)
             assert page.evaluate("window.sent.length") == 0

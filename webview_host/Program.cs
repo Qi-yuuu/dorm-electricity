@@ -40,6 +40,8 @@ namespace DormElectricity {
         private readonly StreamWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
         private readonly Queue<JsonObject> commands = new Queue<JsonObject>();
         private bool draining, quitting, interactive, firstNavigation, reportedLogin;
+        private bool catalog, catalogForm;
+        private int optionsRequest;
         private string token, document, documentOrigin, guard;
         private ulong navigation;
         private int noticeRequest;
@@ -184,6 +186,22 @@ namespace DormElectricity {
             object val;
             return obj.TryGetValue(key, out val) && val is int ? (int)val : 0;
         }
+        private static string[] Labels(JsonObject obj, string key, int min, int max, bool unique) {
+            object raw;
+            if (!obj.TryGetValue(key, out raw)) return null;
+            var list = raw as System.Collections.IList;
+            if (list == null || list.Count < min || list.Count > max) return null;
+            var labels = new List<string>();
+            foreach (object element in list) {
+                string s = element as string;
+                if (String.IsNullOrWhiteSpace(s) || s.Length > 80 || s.Trim() != s ||
+                    Regex.IsMatch(s, @"\p{Cc}") || Regex.IsMatch(Regex.Replace(s, @"\s+", ""),
+                        @"\A(?:请选择.*|[-—]+|选择(?:缴费)?(?:区域|楼栋|楼层|房间))\z") ||
+                    (unique && labels.Contains(s))) return null;
+                labels.Add(s);
+            }
+            return labels.ToArray();
+        }
         private static string Origin(string url) {
             Uri uri;
             if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || uri.Scheme != "https" ||
@@ -201,6 +219,7 @@ namespace DormElectricity {
         }
         private void Idle() {
             token = null; document = null; documentOrigin = null; navigation = 0;
+            catalog = catalogForm = false; optionsRequest = 0;
             noticeRequest = 0; noticeUntil = DateTime.MinValue;
             if (dismissDialog != null) dismissDialog();
             Hide();
@@ -213,6 +232,8 @@ namespace DormElectricity {
             if (op == "start" && !String.IsNullOrWhiteSpace(key)) {
                 if (token != null) return;
                 token = key; interactive = Flag(cmd, "interactive"); reportedLogin = false;
+                catalog = Flag(cmd, "catalog"); catalogForm = false; optionsRequest = 0;
+                if (catalog && !interactive) { Fail("请在设置中手动加载寝室选项。"); Idle(); return; }
                 document = null; documentOrigin = null; navigation = 0; firstNavigation = true;
                 noticeRequest = 0; noticeUntil = DateTime.MinValue;
                 if (interactive && guard != null) {
@@ -221,7 +242,7 @@ namespace DormElectricity {
                     guard = await Browser.AddScriptToExecuteOnDocumentCreatedAsync(PasskeyGuard);
                 }
                 if (token != key) return;
-                if (interactive) { WindowState = FormWindowState.Normal; Show(); Activate(); view.Focus(); }
+                if (interactive && !catalog) { WindowState = FormWindowState.Normal; Show(); Activate(); view.Focus(); }
                 else { Hide(); }
                 Browser.Navigate(StartPage);
                 return;
@@ -244,6 +265,17 @@ namespace DormElectricity {
                 if (request == noticeRequest) {
                     noticeRequest = 0;
                     if (ok) noticeUntil = DateTime.UtcNow.AddSeconds(12);
+                    catalogForm = catalog && ok;
+                }
+                if (catalog && request == optionsRequest) {
+                    optionsRequest = 0;
+                    var path = Labels(cmd, "path", 1, 3, false);
+                    if (ok && (path == null || !catalogForm || documentOrigin != Portal)) {
+                        Fail("请选择学校提供的寝室选项。");
+                        return;
+                    }
+                    Browser.PostWebMessageAsJson(json.Serialize(new {token, document, request, ok, path}));
+                    return;
                 }
                 Browser.PostWebMessageAsJson(json.Serialize(new {token, document, request, ok}));
             }
@@ -258,6 +290,13 @@ namespace DormElectricity {
             }
             firstNavigation = false; navigation = e.NavigationId;
             document = null; documentOrigin = null; noticeRequest = 0;
+            optionsRequest = 0;
+            // Only the school sign-in stage needs a visible window. The desktop
+            // owns the choice controls while we read the portal's live lists.
+            if (catalog) {
+                if (Origin(e.Uri) == Portal) Hide();
+                else if (!Visible) { WindowState = FormWindowState.Normal; Show(); Activate(); view.Focus(); }
+            }
             if (Origin(e.Uri) != Portal) noticeUntil = DateTime.MinValue;
             if (dismissDialog != null) dismissDialog();
         }
@@ -286,7 +325,7 @@ namespace DormElectricity {
             if (token == null || document == null || Origin(e.Source) != documentOrigin) return;
             try {
                 string raw = e.WebMessageAsJson;
-                if (raw.Length > 32768) return;
+                if (raw.Length > (catalog ? 131072 : 32768)) return;
                 var envelope = json.Deserialize<JsonObject>(raw);
                 if (envelope == null || !Current(token, Str(envelope,"document"))) return;
                 if (Flag(envelope,"blocked") && !interactive) { LoginRequired(); return; }
@@ -302,10 +341,22 @@ namespace DormElectricity {
                 if (type == "phase" && documentOrigin == Portal) {
                     string phase = Str(data,"phase");
                     if (phase != "type" && phase != "form" && phase != "read") return;
+                    if (catalog && (phase == "read" || catalogForm)) return;
                     safe["phase"] = phase;
                     noticeUntil = DateTime.MinValue;
                     noticeRequest = phase == "form" ? request : 0;
-                } else if (type == "result" && documentOrigin == Portal) {
+                } else if (type == "options" && documentOrigin == Portal && interactive &&
+                           catalog && catalogForm && optionsRequest == 0) {
+                    var path = Labels(data, "path", 0, 3, false);
+                    var options = Labels(data, "options", 1, 256, true);
+                    if (path == null || options == null) {
+                        Fail("学校返回的寝室选项无效，请重新加载。");
+                        return;
+                    }
+                    safe["path"] = path;
+                    safe["options"] = options;
+                    optionsRequest = request;
+                } else if (type == "result" && documentOrigin == Portal && !catalog) {
                     string reading = Str(data,"value") ?? "";
                     if (!Regex.IsMatch(reading, @"\A-?[0-9]{1,10}(?:\.[0-9]{1,8})?\z")) return;
                     safe["value"] = reading;

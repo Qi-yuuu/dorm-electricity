@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>模拟学校联动表单</title>
+<select id="elcdistrict"></select>
+<select id="elcbuis"></select>
+<select id="elcfloor"></select>
+<select id="elcroom"></select>
+<button id="queryBill">查 询</button>
+<button id="pay">立即缴费</button>
+<p id="result"></p>
+<script>
+const [area, building, floor, room] = document.querySelectorAll("select");
+function setChoices(select, labels, prefix = "") {
+  const inactive = new Option("不可选择", "inactive");
+  inactive.disabled = true;
+  select.replaceChildren(new Option("请选择", "-1"), inactive,
+    ...labels.map((label, i) => new Option(label, prefix + i)));
+  select.selectedIndex = 2;
+}
+setChoices(area, ["北区", "南区"]);
+setChoices(building, ["一号楼", "旧楼"]);
+setChoices(floor, ["B1", "旧楼层"]);
+setChoices(room, ["001室", "001", "旧房间"], "old-");
+// The first option is selected automatically with no placeholder selected.
+// Its label is the same on both branches. Keep the previous options visible
+// until each separate asynchronous load finishes.
+area.onchange = () => setTimeout(() => {
+  setChoices(building, area.value === "1" ? ["一号楼", "三号楼乙", "二号楼"] : ["一号楼", "旧楼"]);
+  building.onchange();
+}, 550);
+building.onchange = () => {
+  const other = building.value === "1";
+  setTimeout(() => {
+    setChoices(floor, other ? ["底层", "二层"] : ["B1", "一层", "阁楼"]);
+    floor.onchange();
+  }, other ? 1000 : 550);
+};
+floor.onchange = () => setTimeout(() => {
+  setChoices(room, floor.value === "0" ? ["001室", "001", "020A"] : ["A-01", "A-03"], "new-");
+}, 550);
+document.getElementById("queryBill").onclick = () => {
+  console.log("catalog:query:" + room.value);
+  document.getElementById("result").innerText = "剩余电量：12.5度";
+};
+document.getElementById("pay").onclick = () => console.log("catalog:PAYMENT_CLICKED");
+</script>

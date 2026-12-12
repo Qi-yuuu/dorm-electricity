@@ -82,3 +82,96 @@ class WebViewSessionTests(unittest.TestCase):
         self.session.begin("second", replace(self.config, student_id="00001"), True)
         self.assertNotEqual(initial, self.create.call_args.args[0])
         self.host.close.assert_called_once()
+
+    def open_catalog(self):
+        self.session.idle()
+        self.assertEqual(self.host.commands.get_nowait()["op"], "idle")
+        self.token = "catalog-test"
+        self.session.begin_catalog(self.token, self.config.student_id)
+        self.assertTrue(self.session.uses_account(self.config.student_id))
+        self.assertFalse(self.session.uses_account("9999"))
+        self.assertEqual(self.host.commands.get_nowait(),
+                         {"op": "start", "token": self.token, "interactive": True, "catalog": True})
+        self.send(event="document", origin=SSO, document="waiting")
+        self.assertTrue(self.host.commands.empty())
+        self.send(event="document", origin=EPAY, document="form")
+        script = self.host.commands.get_nowait()["script"]
+        arguments = script.rsplit("startWebViewPortal(", 1)[1]
+        self.assertIn('"catalog":true', arguments)
+        self.assertIn('"config":{}', arguments)
+        self.assertNotIn("student_id", arguments)
+        for request, phase in enumerate(("type", "form"), 1):
+            self.action(request, "phase", phase=phase)
+            self.assertTrue(self.host.commands.get_nowait()["ok"])
+
+    def test_catalog_walk_backtrack_and_reuse_profile(self):
+        self.open_catalog()
+        branches = [
+            ([], ["甲", "乙"]),
+            (["甲"], ["E 座", "北区"]),
+            (["甲", "E 座"], ["一楼", "B1"]),
+            (["甲", "E 座", "B1"], ["B-2", "B-01"]),
+            (["甲", "北区"], ["1", "2"]),
+            (["乙"], ["另一栋"]),
+        ]
+        for request, (path, labels) in enumerate(branches, 3):
+            if path:
+                self.session.request_options(path)
+                self.assertEqual(self.host.commands.get_nowait(), {
+                    "op": "reply", "token": self.token, "document": "form", "ok": True,
+                    "request": request - 1, "path": path,
+                })
+                with self.assertRaises(ValueError):
+                    self.session.request_options(path)
+            self.assertEqual(self.action(request, "options", path=path, options=labels),
+                             ("options", (tuple(path), tuple(labels))))
+            self.assertTrue(self.host.commands.empty())
+            self.assertIsNone(self.action(request, "options", path=path, options=labels))
+            self.assertTrue(self.host.commands.empty())
+            with self.assertRaises(ValueError):
+                self.session.request_options(["未显示的区域"])
+        self.session.idle()
+        self.assertEqual(self.host.commands.get_nowait()["op"], "idle")
+        with self.assertRaises(ValueError):
+            self.session.request_options(["甲"])
+        self.session.begin("query", self.config, False)
+        self.create.assert_called_once()
+        self.assertNotIn("catalog", self.host.commands.get_nowait())
+
+    def test_catalog_and_reading_are_mutually_exclusive(self):
+        self.send(event="document", origin=EPAY, document="form")
+        self.host.commands.get_nowait()
+        for request, phase in enumerate(("type", "form"), 1):
+            self.action(request, "phase", phase=phase)
+            self.assertTrue(self.host.commands.get_nowait()["ok"])
+        self.assertIsNone(self.action(3, "options", path=[], options=["甲"]))
+        self.assertFalse(self.host.commands.get_nowait()["ok"])
+        self.open_catalog()
+        self.assertIsNone(self.action(3, "phase", phase="read"))
+        self.assertFalse(self.host.commands.get_nowait()["ok"])
+        self.assertEqual(self.session.phase, "form")
+        self.assertIsNone(self.action(4, "result", value="12.0"))
+        self.assertFalse(self.host.commands.get_nowait()["ok"])
+        self.assertIsNone(self.action(5, "options", origin=SSO, path=[], options=["甲"]))
+        self.assertTrue(self.host.commands.empty())
+
+    def test_catalog_invalid_options_and_wrong_branch(self):
+        self.open_catalog()
+        for i, labels in enumerate(([], ["请选择区域"], ["  "], ["甲", "甲"], ["x" * 81],
+                                    ["a\nb"], [1], None, "field", list(map(str, range(257)))), 3):
+            with self.subTest(options=labels):
+                self.assertEqual(self.action(i, "options", path=[], options=labels)[0], "error")
+                self.assertFalse(self.host.commands.get_nowait()["ok"])
+        self.action(20, "options", path=[], options=["东", "西"])
+        self.session.request_options(("西",))
+        self.host.commands.get_nowait()
+        self.assertEqual(self.action(21, "options", path=["东"], options=["1号"])[0], "error")
+        self.assertFalse(self.host.commands.get_nowait()["ok"])
+
+    def test_navigation_invalidates_deferred_catalog_reply(self):
+        self.open_catalog()
+        self.action(3, "options", path=[], options=["区域"])
+        self.assertEqual(self.send(event="document", origin=SSO, document="other")[0], "error")
+        with self.assertRaises(ValueError):
+            self.session.request_options(["区域"])
+        self.assertTrue(self.host.commands.empty())

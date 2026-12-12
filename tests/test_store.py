@@ -12,7 +12,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from dorm_electricity import store
-from dorm_electricity.config import Config, app_dir, rooms_for
+from dorm_electricity.config import Config, app_dir
 from dorm_electricity.desktop import quarter_slot, query_key
 
 
@@ -122,8 +122,12 @@ class StoreTests(unittest.TestCase):
             self.assertFalse(self.call("active")["active"])
 
     def test_rooms_and_slot(self):
-        self.assertEqual(rooms_for("4"), ("1401", "1402", "1403"))
-        self.assertFalse(rooms_for("8"))
+        alternate = Config("00123", "普陀校内宿舍", "中北3舍", "1", "3104")
+        self.assertEqual(alternate.query_fields()["room"], "3104")
+        self.assertNotEqual(query_key(alternate), query_key(self.room))
+        for bad in ["", " ", "请选择房间", "3104\n", "1" * 81]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                replace(alternate, room=bad).validate()
         other = Config("00123", "普陀校外公寓", "同普路1号楼", "4", "1403")
         self.assertNotEqual(query_key(other), query_key(self.room))
         slots = [quarter_slot(datetime(2026, 12, 12, 10, minute).timestamp()) for minute in range(60)]

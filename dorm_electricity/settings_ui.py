@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from sqlite3 import Error as DatabaseError
 from tkinter import messagebox, ttk
 
-from .config import AREAS, BUILDINGS, FLOORS, SUPPORTED_AREA, SUPPORTED_BUILDING, Config, rooms_for
+from .config import DORM_FIELDS, Config, validate_student
 
 
 MODE_HINTS = {
@@ -23,11 +23,19 @@ class SettingsWindow:
         on_save: Callable[[Config], None], on_refresh: Callable[[], None], on_cancel: Callable[[], None],
         on_install: Callable[[], None], on_hide: Callable[[], None],
         on_background_settings: Callable[[], None] | None = None,
+        on_catalog: Callable[[str], None] | None = None,
+        on_options: Callable[[tuple[str, ...]], None] | None = None,
     ):
         self.root = root
         self._saved = config
         self._save = on_save
         self._busy = False
+        self._catalog = False
+        self._loading = False
+        self._choices = {}
+        self._load_catalog = on_catalog
+        self._request_options = on_options
+        self._cancel = on_cancel
         self._current_message = ""
         self._current_error = False
         self._install_guide = None
@@ -37,7 +45,7 @@ class SettingsWindow:
 
         self._fields = {
             k: tk.StringVar(root, getattr(config, k))
-            for k in ("student_id", "area", "building", "floor", "room")
+            for k in ("student_id", *DORM_FIELDS)
         }
         self._autostart = tk.BooleanVar(root, config.autostart)
         initial_mode = "close"
@@ -106,9 +114,14 @@ class SettingsWindow:
                 self._boxes[key] = field
                 field.bind("<<ComboboxSelected>>", lambda _event, key=key: self._select(key))
             field.grid(row=row, column=1, sticky="ew", pady=3)
+        chooser = ttk.Frame(dorm)
+        chooser.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(9, 2))
+        chooser.columnconfigure(1, weight=1)
+        self._catalog_button = ttk.Button(chooser, command=self._toggle_catalog)
+        self._catalog_button.grid(row=0, column=0, sticky="w")
         self._hint = tk.StringVar(root)
-        ttk.Label(dorm, textvariable=self._hint, style="DormHint.TLabel", wraplength=440).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(chooser, textvariable=self._hint, style="DormHint.TLabel", wraplength=290).grid(
+            row=0, column=1, sticky="w", padx=(12, 0))
 
         ttk.Label(display, text="任务栏电量显示位置").grid(row=0, column=0, sticky="w", pady=(2, 4))
         self._monitor = ttk.Combobox(display, state="readonly", values=[
@@ -167,30 +180,78 @@ class SettingsWindow:
         self._reading_label.set(f"剩余电量  ·  {self._saved.building} {self._saved.room}"
                                 if self._saved.room else "剩余电量")
 
-    def _update_dorm(self):
-        area = self._fields["area"].get()
-        building = self._fields["building"].get()
-        floor = self._fields["floor"].get()
-        building_choices = BUILDINGS if area == SUPPORTED_AREA else ()
-        floor_choices = FLOORS if building in building_choices and building == SUPPORTED_BUILDING else ()
-        room_choices = rooms_for(floor) if floor in floor_choices else ()
-        for key, choices in (("area", AREAS), ("building", building_choices),
-                             ("floor", floor_choices), ("room", room_choices)):
-            self._boxes[key].configure(values=choices, state="readonly" if choices else "disabled")
-        if area and area != SUPPORTED_AREA:
-            hint = "该区域暂未开放查询。当前版本支持普陀校外公寓。"
-        elif building and building != SUPPORTED_BUILDING:
-            hint = "该楼栋暂未开放查询。请选择同普路1号楼。"
-        else:
-            hint = "当前版本支持普陀校外公寓 · 同普路1号楼。"
-        self._hint.set(hint)
-
-    def _select(self, key):
-        levels = ("area", "building", "floor", "room")
-        for child in levels[levels.index(key) + 1:]:
-            self._fields[child].set("")
+    def _toggle_catalog(self):
+        if self._catalog:
+            self._cancel()
+            return
+        student = self._fields["student_id"].get().strip()
+        try:
+            validate_student(student)
+        except ValueError as exc:
+            self._hint.set(str(exc))
+            self._student.focus_set()
+            return
+        self._catalog = self._loading = True
         self._update_dorm()
         self._edited()
+        self._load_catalog(student)
+
+    def _update_dorm(self):
+        self._student.configure(state="readonly" if self._catalog else "normal")
+        for key in DORM_FIELDS:
+            choices = self._choices.get(key, ())
+            enabled = choices and not self._loading
+            self._boxes[key].configure(values=choices, state="readonly" if enabled else "disabled")
+        self._catalog_button.configure(text="取消选择" if self._catalog else "从学校加载")
+        if not self._catalog:
+            hint = "如需换寝室，重新加载学校选项。" if self._saved.room else "填写学号后加载寝室列表，需要校园登录。"
+        elif self._loading:
+            hint = "正在读取学校选项，请稍候…"
+        elif self._fields["room"].get():
+            hint = "核对寝室后点“保存设置”。"
+        else:
+            hint = "按顺序选择寝室。选房期间不会查询电量。"
+        self._hint.set(hint)
+
+    def show_options(self, path, options):
+        """Apply only the answer for the current parent chain."""
+        if not self._catalog or not self._loading or len(path) >= len(DORM_FIELDS):
+            return False
+        if tuple(self._fields[k].get() for k in DORM_FIELDS[:len(path)]) != path:
+            return False
+        if not path:
+            # Keep the last saved selection visible until the first page loads.
+            for key in DORM_FIELDS:
+                self._fields[key].set("")
+        key = DORM_FIELDS[len(path)]
+        self._choices[key] = options
+        self._loading = False
+        self._update_dorm()
+        self._edited()
+        self._boxes[key].focus_set()
+        return True
+
+    def end_catalog(self, *, restore=True):
+        self._catalog = self._loading = False
+        self._choices.clear()
+        if restore:
+            for key in DORM_FIELDS:
+                self._fields[key].set(getattr(self._saved, key))
+        self._update_dorm()
+        self._edited()
+
+    def _select(self, key):
+        if not self._catalog or self._loading or self._fields[key].get() not in self._choices.get(key, ()):
+            return
+        length = DORM_FIELDS.index(key) + 1
+        for child in DORM_FIELDS[length:]:
+            self._fields[child].set("")
+            self._choices.pop(child, None)
+        self._loading = length < len(DORM_FIELDS)
+        self._update_dorm()
+        self._edited()
+        if self._loading:
+            self._request_options(tuple(self._fields[k].get() for k in DORM_FIELDS[:length]))
 
     def _draft(self) -> Config:
         fields = {key: value.get().strip() for key, value in self._fields.items()}
@@ -218,18 +279,23 @@ class SettingsWindow:
         draft = self._draft()
         dirty = draft != self._saved
         self._notice.set("有未保存的更改" if dirty else "")
-        changing_browser = draft.independent_webview != self._saved.independent_webview and not self._busy
+        changing_browser = draft.independent_webview != self._saved.independent_webview and not (self._busy or self._catalog)
         if changing_browser:
             self._message.set("保存设置后，将使用所选模式查询。")
         else:
-            default = "等待自动查询" if self._saved.room else "请填写学号、选择寝室，在“显示与启动”选择查询模式后保存。"
+            default = "等待自动查询" if self._saved.room else "填写学号，点“从学校加载”，选好寝室后保存。"
             self._message.set(self._current_message or default)
         self._status.configure(style="DormError.TLabel" if self._current_error and not changing_browser else "DormHint.TLabel")
-        self._save_button.state(["!disabled"] if dirty else ["disabled"])
-        self._refresh.state(["disabled"] if not self._busy and (dirty or not self._saved.room) else ["!disabled"])
+        ready = draft.room and not self._loading and (dirty or self._catalog)
+        self._save_button.state(["!disabled"] if ready else ["disabled"])
+        self._refresh.state(["disabled"] if self._catalog or (not self._busy and (dirty or not self._saved.room)) else ["!disabled"])
+        self._catalog_button.state(["disabled"] if self._busy or not self._load_catalog else ["!disabled"])
 
     def _submit(self):
         draft = self._draft()
+        if self._catalog and (self._loading or any(
+                getattr(draft, k) not in self._choices.get(k, ()) for k in DORM_FIELDS)):
+            return
         try:
             draft.validate()
             self._save(draft)
@@ -238,7 +304,7 @@ class SettingsWindow:
             return
         self._saved = draft
         self._set_reading_label()
-        self._edited()
+        self.end_catalog(restore=False)
         self._notice.set("设置已保存")
 
     def set_status(self, value=None, updated_at="", message="", busy=False, error=False):

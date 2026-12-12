@@ -163,6 +163,30 @@ def finish_query(session, pid, interactive):
     return outcome
 
 
+def check_catalog(session, pid):
+    path = ()
+    for choices, selection in [
+        (("剑川路公寓", "普陀校外公寓"), "普陀校外公寓"),
+        (("同普路2号楼", "同普路1号楼"), "同普路1号楼"),
+        (("3", "4"), "4"),
+        (("1401", "1402", "1403"), None),
+    ]:
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            assert not visible_window(pid), "Listing should stay hidden on the portal."
+            outcome = session.poll()
+            if outcome:
+                assert outcome == ("options", (path, choices)), outcome
+                break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError(f"No options received for {path!r}")
+        if selection is not None:
+            path += (selection,)
+            session.request_options(path)
+    session.idle()
+
+
 def run(directory):
     with local_school(directory) as (school, routes, pin):
         args = (f'--host-resolver-rules="{routes}" --ignore-certificate-errors-spki-list={pin} '
@@ -172,7 +196,7 @@ def run(directory):
             session = WebViewSession()
             config = Config("000000", "普陀校外公寓", "同普路1号楼", "4", "1403", independent_webview=True)
             try:
-                session.begin(secrets.token_hex(16), config, True)
+                session.begin_catalog(secrets.token_hex(16), config.student_id)
                 host = session.host
                 pid = host.process.pid
                 ready = host.events.get(timeout=25)
@@ -181,6 +205,10 @@ def run(directory):
                 verify_routes(pid, routes, pin)
                 assert not visible_window(pid)
                 host.events.put(ready)
+                check_catalog(session, pid)
+                assert not school["traces"], school["traces"]
+                session.begin(secrets.token_hex(16), config, True)
+                assert session.host is host
                 assert finish_query(session, pid, True) == ("done", "17.20")
 
                 school["balance"] = "0"
@@ -194,11 +222,11 @@ def run(directory):
                 result = finish_query(session, pid, False)
                 assert result[0] == "login_required", result
                 assert school["sso"] == 1, school["sso"]
-                assert school["cookie_seen"] == [False, True, True], school["cookie_seen"]
+                assert school["cookie_seen"] == [False, True, True, True], school["cookie_seen"]
                 assert school["traces"] == [STEPS, STEPS], school["traces"]
             finally:
                 session.close()
-    print("PASS: real WebView2 interactive result, hidden repeat with zero balance and same session cookie,"
+    print("PASS: four live dropdowns without submitting, real WebView2 interactive result, hidden repeat with zero balance and same session cookie,"
           " exact room selection, and hidden login expiry.")
 
 

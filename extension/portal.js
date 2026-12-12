@@ -6,6 +6,7 @@ async function runCampusPortal(send) {
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const compact = (value) => String(value ?? "").normalize("NFKC").replace(/\s/g, "");
   const fields = ["缴费区域", "缴费楼栋", "缴费楼层", "缴费房间"];
+  const selectIds = ["elcdistrict", "elcbuis", "elcfloor", "elcroom"];
   const widgets = ".el-select,.ant-select,.layui-form-select,.select2-container,span.combo,[role=combobox]";
   const controls = "select," + widgets;
   const optionSelector = "[role=option],.ant-select-item-option,.el-select-dropdown__item,.layui-form-select dd,.select2-results__option,.combobox-item";
@@ -43,8 +44,8 @@ async function runCampusPortal(send) {
       shown(el) && normName(textOf(el)) === label);
   }
 
-  function exactAction(label) {
-    for (const doc of documents()) {
+  function exactAction(label, roots = documents()) {
+    for (const doc of roots) {
       const matches = named(doc, label);
       const leaf = matches.find((el) => !matches.some((other) => other !== el && el.contains(other)));
       if (leaf) return leaf.closest("button,a,[role=button],[onclick],li") || leaf;
@@ -194,7 +195,8 @@ async function runCampusPortal(send) {
   function valueMatches(text, index, value) {
     const actual = compact(text);
     const wanted = compact(value);
-    if (index < 2) return actual === wanted;
+    if (actual === wanted) return true;
+    if (index < 2) return false;
     if (index === 2) {
       const floor = actual.match(/^第?0*(\d+)(?:楼|层|楼层|F)?$/i);
       return !!floor && Number(floor[1]) === Number(wanted);
@@ -205,6 +207,8 @@ async function runCampusPortal(send) {
   function field(index) {
     const label = fields[index];
     for (const doc of documents()) {
+      const campusSelect = doc.querySelector("select#" + selectIds[index]);
+      if (shown(campusSelect)) return campusSelect;
       const labels = named(doc, label);
       for (const marker of labels.reverse()) {
         const target = marker.tagName === "LABEL" ? marker.control : null;
@@ -230,10 +234,63 @@ async function runCampusPortal(send) {
     return null;
   }
 
-  function selected(control, index, value) {
+  const placeholder = (label) =>
+    /^(?:请选择.*|[-—]+|选择(?:缴费)?(?:区域|楼栋|楼层|房间)|正在加载.*|加载中.*|暂无数据)$/.test(compact(label));
+  const optionLabel = (option) => option.label.trim();
+  function availableOptions(control) {
+    return [...control.options].filter((o) => !o.matches(":disabled") &&
+      !o.closest("[hidden],[aria-hidden=true],[aria-disabled=true]") &&
+      o.value !== "" && optionLabel(o) && !placeholder(optionLabel(o)));
+  }
+
+  function matchingOption(control, index, value, exact) {
+    const choices = availableOptions(control);
+    let matches = choices.filter((o) => optionLabel(o) === value);
+    // Old settings can contain a bare number where the school writes "4楼".
+    if (!exact && !matches.length && /^\d+$/.test(value) && index >= 2) {
+      matches = choices.filter((o) => valueMatches(optionLabel(o), index, value));
+    }
+    if (matches.length > 1) throw new Error("学校页面有重名选项，请核对后重试。");
+    return matches[0];
+  }
+
+  // An old floor/room can have exactly the same label as a new one. Require
+  // actual replacement of its select or option data after changing an ancestor.
+  const stale = new WeakSet();
+  function expectRefresh(index) {
+    for (let child = index + 1; child < fields.length; child++) {
+      const el = field(child);
+      if (el?.tagName !== "SELECT" || !availableOptions(el).length || stale.has(el)) continue;
+      stale.add(el);
+      const observer = new MutationObserver(() => {
+        stale.delete(el);
+        observer.disconnect();
+      });
+      observer.observe(el, {childList: true, subtree: true, characterData: true,
+                            attributes: true, attributeFilter: ["value", "label"]});
+    }
+  }
+
+  // Selecting e.g. a district can start a second load for its default
+  // building. Do not race that load with a change to another building.
+  function loadingDefaults(control, index) {
+    for (let i = index + 1; i < fields.length; i++) {
+      if (control?.tagName !== "SELECT" || !availableOptions(control).includes(control.selectedOptions[0])) break;
+      control = field(i);
+      if (stale.has(control)) return true;
+    }
+    return false;
+  }
+
+  function ready(control) {
+    return control && !stale.has(control) && !control.matches(":disabled") &&
+      control.getAttribute("aria-disabled") !== "true" && control.getAttribute("aria-busy") !== "true";
+  }
+
+  function selected(control, index, value, exact = false) {
     if (control.tagName === "SELECT") {
-      const opt = control.selectedOptions[0];
-      return opt && valueMatches(opt.text, index, value);
+      const opt = matchingOption(control, index, value, exact);
+      return !!opt && control.selectedOptions[0] === opt;
     }
     const parts = [control, ...control.querySelectorAll("input,.ant-select-selection-item,.select2-selection__rendered,.el-input__inner,.combo-text")];
     return parts.some((el) => [el.value, el.title, el.innerText].some((v) => v != null && valueMatches(v, index, value)));
@@ -257,19 +314,20 @@ async function runCampusPortal(send) {
     }
   }
 
-  async function choose(index, value) {
+  async function choose(index, value, exact = false) {
     let openAt = 0;
     let clicked = false;
     await wait(() => {
-      acknowledgeNotice();
+      if (!exact) acknowledgeNotice();
       const control = field(index);
-      if (!control || control.disabled || control.getAttribute("aria-disabled") === "true") return false;
-      if (selected(control, index, value)) return true;
+      if (!ready(control) || (exact && control.tagName !== "SELECT")) return false;
+      if (selected(control, index, value, exact)) return true;
       if (clicked) return false;
       if (control.tagName === "SELECT") {
-        const options = [...control.options].filter((o) => !o.disabled && valueMatches(o.text, index, value));
-        if (options.length !== 1) return false;
-        control.selectedIndex = options[0].index;
+        const option = matchingOption(control, index, value, exact);
+        if (!option || loadingDefaults(control, index)) return false;
+        expectRefresh(index);
+        control.selectedIndex = option.index;
         for (const name of ["input", "change"]) {
           control.dispatchEvent(new control.ownerDocument.defaultView.Event(name, {bubbles: true}));
         }
@@ -288,6 +346,52 @@ async function runCampusPortal(send) {
       }
       return false;
     }, "选择" + fields[index] + "“" + value + "”");
+  }
+
+  function checkPath(path, doc, exact = false) {
+    if (!path.every((value, index) => {
+      const el = field(index);
+      return ready(el) && el.ownerDocument === doc && (!exact || el.tagName === "SELECT") &&
+        selected(el, index, value, exact);
+    })) throw new Error("网页中的宿舍选择发生变化，请重试。");
+  }
+
+  const validLabel = (s) => typeof s === "string" && s.length > 0 && s.length <= 80 &&
+    s.trim() === s && !/[\u0000-\u001f\u007f-\u009f]/.test(s) && !placeholder(s);
+
+  async function listDorms() {
+    let path = [];
+    while (true) {
+      for (let i = 0; i < path.length; i++) await choose(i, path[i], true);
+      let previous;
+      const options = await wait(() => {
+        const el = field(path.length);
+        if (!ready(el) || el.tagName !== "SELECT" || !shown(el)) {
+          previous = null;
+          return;
+        }
+        const choices = availableOptions(el);
+        const labels = choices.map(optionLabel);
+        // List updates can span several mutations. Require two consecutive
+        // identical snapshots, including the underlying option values.
+        const snapshot = JSON.stringify(choices.map((o) => [optionLabel(o), o.value]));
+        if (!labels.length || previous !== snapshot) {
+          previous = snapshot;
+          return;
+        }
+        checkPath(path, el.ownerDocument, true);
+        if (labels.length > 256 || !labels.every(validLabel) || new Set(labels).size !== labels.length) {
+          throw new Error("学校页面的寝室选项重复或格式异常，请核对后重试。");
+        }
+        return labels;
+      }, "读取" + fields[path.length] + "选项");
+      const reply = await send({type: "options", path, options});
+      if (!reply?.ok) return;
+      path = reply.path;
+      if (!Array.isArray(path) || !path.length || path.length > 3 || !path.every(validLabel)) {
+        throw new Error("寝室选择无效，请重新加载。");
+      }
+    }
   }
 
   function parseNumber(text) {
@@ -328,16 +432,22 @@ async function runCampusPortal(send) {
   async function enterForm(config) {
     const values = [config.area, config.building, config.floor, config.room];
     for (let i = 0; i < fields.length; i++) await choose(i, values[i]);
-    const button = await wait(() => exactAction("查询"), "找到查询按钮");
-    if (!values.every((v, i) => { const el = field(i); return el && selected(el, i, v); })) {
-      throw new Error("网页中的宿舍选择发生变化，请重新查询。");
-    }
+    const doc = field(0)?.ownerDocument;
+    checkPath(values, doc);
+    const query = () => {
+      const button = doc.getElementById("queryBill");
+      if (!button) return exactAction("查询", [doc]);
+      return shown(button) && ready(button) && normName(textOf(button)) === "查询" ? button : null;
+    };
+    const button = await wait(query, "找到查询按钮");
     const before = reading();
     let changed = false;
     const observer = before && new MutationObserver(() => { changed = true; });
     observer?.observe(before.element, {characterData: true, childList: true, subtree: true, attributes: true, attributeFilter: ["value"]});
     try {
       await advance("read");
+      checkPath(values, doc);
+      if (query() !== button) throw new Error("页面已更新，请重新查询。");
       button.click();
       const result = await wait(() => {
         const next = reading();
@@ -359,6 +469,8 @@ async function runCampusPortal(send) {
   async function run() {
     const job = await send({type: "context"});
     if (!job?.ok) return;
+    if (job.catalog === true && (job.interactive !== true || location.origin !== "https://epay.ecnu.edu.cn" ||
+                                !["entry", "type", "form"].includes(job.phase))) return;
     if (location.origin === "https://sso.ecnu.edu.cn") {
       if (job.interactive === false) {
         await send({type: "login_required"});
@@ -374,6 +486,10 @@ async function runCampusPortal(send) {
       await advance(next);
       entry.click();
       phase = next;
+    }
+    if (job.catalog === true) {
+      if (phase === "form") await listDorms();
+      return;
     }
     if (phase === "form") await enterForm(job.config);
     else if (phase === "read") {

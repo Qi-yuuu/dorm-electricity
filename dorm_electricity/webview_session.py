@@ -9,13 +9,17 @@ import sys
 import threading
 from pathlib import Path
 
-from .config import app_dir
+from .config import app_dir, valid_dorm_label
 from .store import valid_reading
 
 SSO = "https://sso.ecnu.edu.cn"
 EPAY = "https://epay.ecnu.edu.cn"
 NEXT_PHASE = {"entry": "type", "type": "form", "form": "read"}
 LOGIN_REQUIRED = "校园平台需要重新登录。请点“立即查询”，在内置窗口登录学校账号。"
+
+
+def _profile(student_id):
+    return app_dir() / "WebView2Profile" / hashlib.sha256(student_id.encode()).hexdigest()
 
 
 class Host:
@@ -75,16 +79,34 @@ class WebViewSession:
         self.profile = None
         self.token = None
         self.origin = None
+        self.catalog = False
+        self._clear_options()
+
+    def _clear_options(self):
+        self._pending_request = None
+        self._expected_path = ()
+        self._choices = {}
+
+    def uses_account(self, student_id):
+        return self.host is not None and self.profile == _profile(student_id) and self.host.process.poll() is None
 
     def begin(self, token, config, interactive):
         fields = config.query_fields()
-        account = hashlib.sha256(fields["student_id"].encode()).hexdigest()
-        profile = app_dir() / "WebView2Profile" / account
-        if self.host is None or self.profile != profile or self.host.process.poll() is not None:
+        self._begin(token, fields["student_id"], interactive, fields)
+
+    def begin_catalog(self, token, student_id):
+        """Use the account's profile for login but pass no identifying fields into the page."""
+        self._begin(token, student_id, True, None)
+
+    def _begin(self, token, student_id, interactive, fields):
+        if not self.uses_account(student_id):
             self.close()
+            profile = _profile(student_id)
             self.host = Host(profile)
             self.profile = profile
-        self.fields = fields
+        self._clear_options()
+        self.catalog = fields is None
+        self.fields = fields or {}
         self.interactive = interactive
         self.token = token
         self.document = self.origin = None
@@ -93,16 +115,35 @@ class WebViewSession:
             self._start_navigation()
 
     def _start_navigation(self):
-        self.host.commands.put({"op": "start", "token": self.token, "interactive": self.interactive})
+        cmd = {"op": "start", "token": self.token, "interactive": self.interactive}
+        if self.catalog:
+            cmd["catalog"] = True
+        self.host.commands.put(cmd)
+
+    def request_options(self, path):
+        """Resume the page's suspended options request with the user's next parent path."""
+        if not self.token or not self.catalog or self._pending_request is None:
+            raise ValueError("当前没有可继续的寝室选择，请重新加载。")
+        path = tuple(path)
+        if not 1 <= len(path) <= 3 or any(
+                label not in self._choices.get(path[:i], ()) for i, label in enumerate(path)):
+            raise ValueError("请从学校已提供的选项中逐级选择寝室。")
+        self._expected_path = path
+        self.host.commands.put({"op": "reply", "token": self.token, "document": self.document,
+                                "request": self._pending_request, "ok": True, "path": list(path)})
+        self._pending_request = None
 
     def idle(self):
         if self.token and self.host:
             self.host.commands.put({"op": "idle", "token": self.token})
         self.token = None
+        self._clear_options()
 
     def progress(self):
         if self.origin == SSO:
             return "请在内置窗口选择扫码、账号密码或通行密钥登录。" if self.interactive else "正在检查校园登录状态…"
+        if self.catalog and self.phase == "form":
+            return "正在读取学校的寝室选项…"
         return {"entry": "正在打开水电缴费…", "type": "正在选择用电缴费…",
                 "form": "正在选择寝室…", "read": "正在读取剩余电量…"}[self.phase]
 
@@ -110,6 +151,7 @@ class WebViewSession:
         if self.host:
             self.host.close()
         self.host = self.profile = self.token = None
+        self._clear_options()
 
     def poll(self):
         while self.host and self.token:
@@ -149,6 +191,9 @@ class WebViewSession:
         if kind == "document":
             if self.document == document:
                 return
+            if self.catalog and self._choices:
+                self._clear_options()
+                return "error", "选择寝室期间学校页面已切换，请重新加载。"
             from .webview_portal import make_script
             self.document, self.origin = document, origin
             self.last_request = 0
@@ -156,7 +201,7 @@ class WebViewSession:
                 # Account entry, QR login and passkeys belong to the school's page.
                 return
             script = make_script(token=self.token, document=document, config=self.fields, phase=self.phase,
-                                 login_clicked=False, interactive=self.interactive)
+                                 login_clicked=False, interactive=self.interactive, catalog=self.catalog)
             self.host.commands.put({"op": "eval", "token": self.token, "document": document, "script": script})
         elif kind == "message" and self.document == document and self.origin == origin:
             data = event.get("data")
@@ -167,15 +212,29 @@ class WebViewSession:
                 return
             self.last_request = request
             ok, outcome = self._action(origin, data)
-            self.host.commands.put({"op": "reply", "token": self.token, "document": document,
-                                    "request": request, "ok": ok})
+            if ok is not None:
+                self.host.commands.put({"op": "reply", "token": self.token, "document": document,
+                                        "request": request, "ok": ok})
             return outcome
 
     def _action(self, origin, data):
         action = data.get("type")
         if action == "phase" and origin == EPAY and self.phase in NEXT_PHASE and data.get("phase") == NEXT_PHASE[self.phase]:
+            if self.catalog and data["phase"] == "read":
+                return False, None
             self.phase = data["phase"]
-        elif action == "result" and origin == EPAY and self.phase == "read" and valid_reading(data.get("value")):
+        elif (action == "options" and self.catalog and self.interactive and origin == EPAY
+              and self.phase == "form" and self._pending_request is None):
+            path, options = data.get("path"), data.get("options")
+            if (not isinstance(path, list) or tuple(path) != self._expected_path
+                    or not isinstance(options, list) or not 1 <= len(options) <= 256
+                    or not all(valid_dorm_label(item) for item in options) or len(set(options)) != len(options)):
+                return False, ("error", "学校返回的寝室选项无效，请重新加载。")
+            self._choices[self._expected_path] = tuple(options)
+            self._pending_request = data["request"]
+            return None, ("options", (self._expected_path, tuple(options)))
+        elif (action == "result" and not self.catalog and origin == EPAY and self.phase == "read"
+              and valid_reading(data.get("value"))):
             return True, ("done", data["value"])
         elif action == "login_required" and origin == SSO and not self.interactive:
             return True, ("login_required", LOGIN_REQUIRED)
