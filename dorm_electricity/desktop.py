@@ -4,6 +4,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 import hashlib
 import json
 import secrets
@@ -13,7 +14,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from . import edge, store
-from .config import Config, app_dir, load_config, save_config, validate_student
+from .config import Config, app_dir, load_config, parse_threshold, save_config, validate_student
 from .settings_ui import SettingsWindow
 from .webview_session import WebViewSession
 from .windows import WindowsShell, edge_window_open, enable_dpi_awareness, get_autostart, list_monitors, set_autostart
@@ -83,7 +84,8 @@ class Desktop:
         self.ui = SettingsWindow(root, self.config, [(m.id, m.label) for m in monitors],
                                  on_save=self.save, on_refresh=self.manual, on_cancel=self.cancel, on_install=self.install,
                                  on_hide=root.withdraw, on_background_settings=self.background_settings,
-                                 on_catalog=self.load_catalog, on_options=self.request_options)
+                                 on_catalog=self.load_catalog, on_options=self.request_options,
+                                 on_preview=self.preview_alert)
         self.shell = WindowsShell(root, self.ui.show, self.manual, self.close)
         self.shell.set_monitor(self.config.monitor_id)
         self.slot = quarter_slot(time.time())
@@ -102,9 +104,39 @@ class Desktop:
         self.timer = root.after(650, self.tick)
 
     def render(self):
-        self.ui.set_status(self.value, self.updated, self.message, busy=bool(self.token), error=self.error)
+        low = self.low_power
+        self.ui.set_status(self.value, self.updated, self.message, busy=bool(self.token), error=self.error,
+                           low_power=low)
         text = "尚无读数" if self.value is None else f"{self.value} 度 · {self.updated}"
+        if low:
+            text = "电量偏低 · " + text
         self.shell.update_reading(self.value, f"宿舍电量 {self.config.room}\n{text}\n{self.message}".strip())
+
+    @property
+    def low_power(self):
+        limit = self.config.alert_limit
+        return limit is not None and store.valid_reading(self.value) and Decimal(self.value) < limit
+
+    def preview_alert(self, threshold):
+        # A preview never reads the portal or changes the real alert state.
+        example = max(Decimal(0), parse_threshold(threshold) - Decimal("0.1"))
+        return self.shell.notify_low_power(format(example, "f"), threshold, preview=True)
+
+    def check_alert(self, room_key):
+        """Only a fresh successful reading can start or end a low-power episode."""
+        previous = store.get_setting("low_power_alert")
+        if not self.low_power:
+            if previous is not None:
+                store.set_setting("low_power_alert", None)
+            return True
+        threshold = format(self.config.alert_limit.normalize(), "f")
+        current = {"room_key": room_key, "threshold": threshold}
+        if previous == current:
+            return True
+        if not self.shell.notify_low_power(self.value, threshold):
+            return False
+        store.set_setting("low_power_alert", current)
+        return True
 
     @property
     def pause_key(self):
@@ -217,6 +249,8 @@ class Desktop:
         if different_room or backend_changed:
             store.clear_jobs()
             self.token = None
+        if different_room or config.alert_limit != self.config.alert_limit:
+            store.set_setting("low_power_alert", None)
         self.config = config
         if different_room or backend_changed:
             self.paused = ""
@@ -319,9 +353,13 @@ class Desktop:
         if status == "done":
             self.value = job["value"]
             self.updated = datetime.now().strftime("%Y-%m-%d %H:%M")
-            store.set_setting("reading", {"room_key": query_key(self.config), "value": self.value,
+            room_key = query_key(self.config)
+            store.set_setting("reading", {"room_key": room_key, "value": self.value,
                                           "updated": self.updated})
-            self.finish("查询成功，下次将在整刻自动更新。", False)
+            message = "查询成功，下次将在整刻自动更新。"
+            if not self.check_alert(room_key):
+                message = "电量偏低，Windows 通知发送失败。下次查询时会重试。"
+            self.finish(message, False)
         elif status == "error":
             self.finish(job["value"], True, pause=job["error_code"] == "login_required")
         elif now >= job["expires"]:

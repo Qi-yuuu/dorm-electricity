@@ -532,6 +532,32 @@ class WindowsShell:
         if self._monitor:
             self._position_readout()
 
+    def notify_low_power(self, value: str, threshold: str, *, preview: bool = False) -> bool:
+        """Return whether Windows accepted the alert. System settings control its visibility."""
+        if self._closed:
+            return False
+        # Keep NIF_INFO off the persistent icon: refreshing its tooltip must
+        # never replay an alert or include the room number in a notification.
+        alert = _NotifyIcon(
+            size=C.sizeof(_NotifyIcon), window=self._data.window, id=self._data.id,
+            flags=0x10,  # NIF_INFO
+            title="低电量提醒预览" if preview else "宿舍电量不足",
+            info=(f"示例电量 {value} 度，低于提醒值 {threshold} 度。实际读数未改变。" if preview else
+                  f"剩余 {value} 度，低于提醒值 {threshold} 度。请及时购电。"),
+            info_flags=1 if preview else 2,  # NIIF_INFO or NIIF_WARNING
+        )
+        if self._installed:
+            if _notify(1, C.byref(alert)):  # NIM_MODIFY
+                return True
+            # A rejected alert need not mean the tray icon was lost. Never
+            # try to add a duplicate if ordinary icon updates still work.
+            if _notify(1, C.byref(self._data)):
+                return False
+        # Explorer might have restarted before the maintenance timer ran.
+        self._installed = False
+        self._install_icon()
+        return self._installed and bool(_notify(1, C.byref(alert)))
+
     def _update_icon(self):
         key = _compact_value(self._value), self._light
         previous = None
@@ -573,7 +599,7 @@ class WindowsShell:
             event = lparam & 0xFFFF
             if event == 0x007B:  # WM_CONTEXTMENU
                 self._menu()
-            elif event in (0x0400, 0x0401):  # NIN_SELECT, NIN_KEYSELECT
+            elif event in (0x0400, 0x0401, 0x0405):  # NIN_SELECT, NIN_KEYSELECT, NIN_BALLOONUSERCLICK
                 self._pending.append(1)
             return 0
         if message == 0x0202:  # WM_LBUTTONUP on the readout

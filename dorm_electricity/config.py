@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -24,6 +25,15 @@ def validate_student(student_id: str) -> None:
         raise ValueError("请输入学号，学号中不能有空格。")
 
 
+def parse_threshold(text: str) -> Decimal:
+    """Accept a positive number in the same units and precision as portal readings."""
+    if isinstance(text, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,8})?", text):
+        number = Decimal(text)
+        if number > 0:
+            return number
+    raise ValueError("请输入大于 0 的度数，例如 20 或 12.5，最多 9 位整数和 8 位小数。")
+
+
 @dataclass(frozen=True)
 class Config:
     student_id: str = ""
@@ -36,6 +46,8 @@ class Config:
     keep_edge_open: bool = False
     background_query: bool = False
     independent_webview: bool = False
+    alert_enabled: bool = True
+    alert_threshold: str = "20"
 
     def validate(self) -> None:
         validate_student(self.student_id)
@@ -48,6 +60,13 @@ class Config:
             raise ValueError("查询模式的设置值无效。")
         if sum(modes) > 1:
             raise ValueError("只能选择一种查询模式。")
+        if not isinstance(self.alert_enabled, bool):
+            raise ValueError("低电量提醒开关的设置值无效。")
+        parse_threshold(self.alert_threshold)
+
+    @property
+    def alert_limit(self) -> Decimal | None:
+        return parse_threshold(self.alert_threshold) if self.alert_enabled else None
 
     def query_fields(self) -> dict[str, str]:
         self.validate()

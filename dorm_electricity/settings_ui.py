@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from sqlite3 import Error as DatabaseError
 from tkinter import messagebox, ttk
 
-from .config import DORM_FIELDS, Config, validate_student
+from .config import DORM_FIELDS, Config, parse_threshold, validate_student
 
 
 MODE_HINTS = {
@@ -25,6 +25,7 @@ class SettingsWindow:
         on_background_settings: Callable[[], None] | None = None,
         on_catalog: Callable[[str], None] | None = None,
         on_options: Callable[[tuple[str, ...]], None] | None = None,
+        on_preview: Callable[[str], bool] | None = None,
     ):
         self.root = root
         self._saved = config
@@ -36,6 +37,7 @@ class SettingsWindow:
         self._load_catalog = on_catalog
         self._request_options = on_options
         self._cancel = on_cancel
+        self._preview = on_preview
         self._current_message = ""
         self._current_error = False
         self._install_guide = None
@@ -48,6 +50,8 @@ class SettingsWindow:
             for k in ("student_id", *DORM_FIELDS)
         }
         self._autostart = tk.BooleanVar(root, config.autostart)
+        self._alert_enabled = tk.BooleanVar(root, config.alert_enabled)
+        self._alert_threshold = tk.StringVar(root, config.alert_threshold)
         initial_mode = "close"
         if config.independent_webview:
             initial_mode = "webview"
@@ -76,6 +80,9 @@ class SettingsWindow:
         self._time = tk.StringVar(root, "等待首次查询")
         card_options = {"background": "#174d46", "foreground": "#ebf6f1", "anchor": "w"}
         tk.Label(card, textvariable=self._reading_label, **card_options).grid(row=0, column=0, sticky="w")
+        self._warning = tk.StringVar(root)
+        tk.Label(card, textvariable=self._warning, bg="#174d46", fg="#ffda8c").grid(
+            row=0, column=1, sticky="e")
         reading_row = tk.Frame(card, bg="#174d46")
         reading_row.grid(row=1, column=0, sticky="w")
         tk.Label(reading_row, textvariable=self._reading, font=("Segoe UI", 26, "bold"),
@@ -95,8 +102,10 @@ class SettingsWindow:
         tabs.grid(row=2, column=0, sticky="ew")
         dorm = ttk.Frame(tabs, padding=(12, 10))
         display = ttk.Frame(tabs, padding=(12, 10))
+        alerts = ttk.Frame(tabs, padding=(14, 14))
         tabs.add(dorm, text="  学号与寝室  ")
         tabs.add(display, text="  显示与启动  ")
+        tabs.add(alerts, text="  低电量提醒  ")
         dorm.columnconfigure(1, weight=1)
         display.columnconfigure(0, weight=1)
 
@@ -152,6 +161,8 @@ class SettingsWindow:
         self._background_settings.grid(row=8, column=0, sticky="w", pady=(4, 0))
         if on_background_settings is None:
             self._background_settings.state(["disabled"])
+        self._build_alerts(alerts)
+
         connect = self._extension_setup = ttk.Frame(main)
         connect.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         connect.columnconfigure(1, weight=1)
@@ -170,11 +181,53 @@ class SettingsWindow:
         self._save_button = ttk.Button(actions, text="保存设置", command=self._submit)
         self._save_button.grid(row=0, column=2)
         self._fields["student_id"].trace_add("write", lambda *_: self._edited())
+        self._alert_threshold.trace_add("write", lambda *_: self._alert_changed())
         self._update_dorm()
+        self._alert_changed()
         self._mode_changed()
         self.set_status()
         self.root.update_idletasks()
         self.root.minsize(self.root.winfo_reqwidth(), 1)
+
+    def _build_alerts(self, panel):
+        self._alert_switch = ttk.Checkbutton(panel, text="启用低电量提醒", variable=self._alert_enabled,
+                                             command=self._alert_changed)
+        self._alert_switch.pack(anchor="w")
+        row = ttk.Frame(panel)
+        row.pack(anchor="w", pady=(14, 6))
+        ttk.Label(row, text="剩余电量低于").pack(side="left")
+        self._threshold_entry = ttk.Entry(row, textvariable=self._alert_threshold, width=9, justify="center")
+        self._threshold_entry.pack(side="left", padx=7)
+        ttk.Label(row, text="度时通知我").pack(side="left")
+        ttk.Label(panel, text="手动和自动查询都生效。持续低于提醒值只通知一次，电量恢复后再次跌破才会重新提醒。",
+                  style="DormHint.TLabel", wraplength=388, justify="left").pack(anchor="w", pady=(3, 12))
+        ttk.Separator(panel).pack(fill="x")
+        self._preview_button = ttk.Button(panel, text="预览提醒", command=self._preview_alert)
+        self._preview_button.pack(anchor="w", pady=(12, 5))
+        self._alert_hint = ttk.Label(panel, style="DormHint.TLabel", wraplength=388, justify="left")
+        self._alert_hint.pack(anchor="w")
+
+    def _alert_changed(self):
+        enabled = self._alert_enabled.get()
+        self._threshold_entry.configure(state="normal" if enabled else "disabled")
+        self._alert_hint.configure(style="DormHint.TLabel", text="使用示例电量发送 Windows 通知，不查询或更改真实读数。")
+        try:
+            parse_threshold(self._alert_threshold.get().strip())
+        except ValueError as exc:
+            if not enabled:
+                # A partially edited number must not prevent turning alerts off.
+                self._alert_threshold.set(self._saved.alert_threshold)
+            else:
+                self._alert_hint.configure(text=str(exc), style="DormError.TLabel")
+        self._edited()
+
+    def _preview_alert(self):
+        threshold = self._alert_threshold.get().strip()
+        if self._preview and self._preview(threshold):
+            self._alert_hint.configure(text="预览已发送。如未看到横幅，请检查 Windows 通知和勿扰设置。",
+                                       style="DormHint.TLabel")
+        else:
+            self._alert_hint.configure(text="无法发送通知，请稍后重试。", style="DormError.TLabel")
 
     def _set_reading_label(self):
         self._reading_label.set(f"剩余电量  ·  {self._saved.building} {self._saved.room}"
@@ -258,7 +311,8 @@ class SettingsWindow:
         mode = self._mode.get()
         return Config(**fields, monitor_id=self._monitor_choices[self._monitor.current()][0],
                       autostart=self._autostart.get(), keep_edge_open=mode == "keep",
-                      background_query=mode == "background", independent_webview=mode == "webview")
+                      background_query=mode == "background", independent_webview=mode == "webview",
+                      alert_enabled=self._alert_enabled.get(), alert_threshold=self._alert_threshold.get().strip())
 
     def _mode_changed(self):
         mode = self._mode.get()
@@ -286,7 +340,14 @@ class SettingsWindow:
             default = "等待自动查询" if self._saved.room else "填写学号，点“从学校加载”，选好寝室后保存。"
             self._message.set(self._current_message or default)
         self._status.configure(style="DormError.TLabel" if self._current_error and not changing_browser else "DormHint.TLabel")
-        ready = draft.room and not self._loading and (dirty or self._catalog)
+        try:
+            parse_threshold(draft.alert_threshold)
+            valid_threshold = True
+        except ValueError:
+            valid_threshold = False
+        preview = valid_threshold and draft.alert_enabled and self._preview is not None
+        self._preview_button.state(["!disabled"] if preview else ["disabled"])
+        ready = valid_threshold and draft.room and not self._loading and (dirty or self._catalog)
         self._save_button.state(["!disabled"] if ready else ["disabled"])
         self._refresh.state(["disabled"] if self._catalog or (not self._busy and (dirty or not self._saved.room)) else ["!disabled"])
         self._catalog_button.state(["disabled"] if self._busy or not self._load_catalog else ["!disabled"])
@@ -307,11 +368,12 @@ class SettingsWindow:
         self.end_catalog(restore=False)
         self._notice.set("设置已保存")
 
-    def set_status(self, value=None, updated_at="", message="", busy=False, error=False):
+    def set_status(self, value=None, updated_at="", message="", busy=False, error=False, low_power=False):
         self._busy = busy
         self._current_message = message
         self._current_error = error
         self._reading.set("—" if value is None else str(value))
+        self._warning.set("电量偏低" if low_power else "")
         self._time.set(f"上次更新  {updated_at}" if updated_at else "等待首次查询")
         self._refresh.configure(text="取消查询" if busy else "立即查询")
         self._edited()
