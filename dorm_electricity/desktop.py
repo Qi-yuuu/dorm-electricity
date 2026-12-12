@@ -68,9 +68,9 @@ class Desktop:
         except ValueError as exc:
             self.config = Config()
             self.message, self.error = str(exc), True
-        if not self.config.room:
-            secondary = next((monitor.id for monitor in monitors if not monitor.primary), "")
-            self.config = replace(self.config, monitor_id=secondary)
+        if not self.config.room and monitors:
+            preferred = next((m for m in monitors if not m.primary), monitors[0])
+            self.config = replace(self.config, monitor_id=preferred.id)
         self.config = replace(self.config, autostart=get_autostart())
         self.webview = WebViewSession()
         self.extension = None if self.config.independent_webview else edge.prepare_bridge()

@@ -1,8 +1,8 @@
 # 华东师大宿舍电量 · ECNU Dorm Electricity
 
-在 Windows 任务栏旁查看宿舍还剩多少度电。程序每 15 分钟向华东师大校园缴费平台查询一次，在系统托盘显示读数，也可以把带小数的电量放在副屏任务栏旁。选择独立 WebView2 模式后，日常使用的 Edge 完全退出也能自动更新。
+在 Windows 任务栏上查看宿舍还剩多少度电。程序每 15 分钟向华东师大校园缴费平台查询一次，在所选屏幕的通知区或时钟左侧显示闪电图标和剩余度数。选择独立 WebView2 模式后，日常使用的 Edge 完全退出也能自动更新。
 
-**[下载 v0.2.0 Demo（Windows x64）](https://github.com/Qi-yuuu/dorm-electricity/releases/download/v0.2.0/DormElectricity.exe)** · [发行说明与校验文件](https://github.com/Qi-yuuu/dorm-electricity/releases/tag/v0.2.0) · [新电脑安装指南](docs/新电脑安装指南.md) · [MIT 许可证](LICENSE)
+**[下载 v0.2.1 Demo（Windows x64）](https://github.com/Qi-yuuu/dorm-electricity/releases/download/v0.2.1/DormElectricity.exe)** · [发行说明与校验文件](https://github.com/Qi-yuuu/dorm-electricity/releases/tag/v0.2.1) · [新电脑安装指南](docs/新电脑安装指南.md) · [MIT 许可证](LICENSE)
 
 当前 Demo 支持 **普陀校外公寓 → 同普路1号楼**，覆盖 1 至 7 楼，每层 01、02、03 三间。程序只查询剩余电量。首次使用和学校登录过期时，请在校园登录窗口完成验证。
 
@@ -21,7 +21,11 @@
 2. 开启 **开发人员模式**，点 **加载解压缩的扩展**。在指引中点 **复制目录**，在 Edge 弹出的文件夹选择框中按 Ctrl+L 粘贴并回车，点 **选择文件夹**。选择包含 `manifest.json` 的整个 `%LOCALAPPDATA%\ECNUDormElectricity\extension` 文件夹。管理页应列出 **华东师大宿舍电量**。
 3. 保存学号、寝室和所选模式，点 **立即查询**，按 Edge 或 Windows 的提示确认通行密钥。三种扩展模式的窗口行为见下文。
 
-首次检测到双屏时，程序预选副屏。通知区域图标用简写数字显示电量，鼠标悬停可见完整读数和更新时间。若图标在折叠菜单中，可在 Windows 任务栏设置中打开它。选定显示器上的浮窗紧邻任务栏，显示带小数的完整电量。单击图标或浮窗打开设置，右键可查询或退出。关闭设置窗口后程序继续运行。
+## 任务栏显示
+
+在 **显示与启动 → 任务栏电量显示位置** 选择主屏或副屏，点 **保存设置**。首次设置时优先选择副屏。电量以透明单行样式显示，例如 **⚡ 42.8 度**，字号跟随显示器缩放，文字根据任务栏背景切换深浅色。样式参考了 [BatteryHub](https://github.com/ferloom/Wireless-Device-Battery-Monitor)。
+
+单击读数打开设置，右键可立即查询或退出。选中 **仅显示通知区域图标**，或所选屏幕没有可用的水平任务栏时，可在系统托盘查看简写数字，悬停查看完整读数和更新时间。关闭设置窗口后程序继续运行。
 
 ## 查询行为
 
@@ -48,7 +52,7 @@
 
 | 语言 | 负责的功能 |
 | --- | --- |
-| Python | 用 Tkinter 构建设置窗口，调用 Windows API 显示托盘图标和多屏浮窗，用 SQLite 保存查询状态和上次读数，按整刻调度查询 |
+| Python | 用 Tkinter 构建设置窗口，调用 Windows API 显示托盘图标和任务栏读数，用 SQLite 保存查询状态和上次读数，按整刻调度查询 |
 | C# | 用 WinForms 承载独立的 WebView2 窗口，管理校园登录会话和学校页面提示 |
 | JavaScript | 在 WebView2 和 Edge 扩展中操作校园页面，逐级选择寝室，读取剩余电量 |
 | HTML | 展示 Edge 扩展的权限设置、查询等待和登录提示页面 |
@@ -76,7 +80,7 @@ python -m venv .venv
 | 目录或文件 | 内容 |
 | --- | --- |
 | `dorm_electricity/config.py`、`settings_ui.py` | 寝室规则、配置和设置窗口 |
-| `dorm_electricity/windows.py` | Windows 通知区域图标、多屏浮窗和自启 |
+| `dorm_electricity/windows.py`、`taskbar.py` | Windows 托盘图标、任务栏定位与绘制、多屏选择和自启 |
 | `dorm_electricity/desktop.py`、`store.py` | 整刻调度、单实例管理、任务和最后成功读数 |
 | `dorm_electricity/edge.py` | 启动 Edge、注册扩展消息宿主、处理本地消息协议 |
 | `webview_host/` | 独立 WebView2 查询窗口及其构建脚本 |

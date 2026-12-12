@@ -110,7 +110,7 @@ class SettingsWindow:
         ttk.Label(dorm, textvariable=self._hint, style="DormHint.TLabel", wraplength=440).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        ttk.Label(display, text="电量浮窗位置").grid(row=0, column=0, sticky="w", pady=(2, 4))
+        ttk.Label(display, text="任务栏电量显示位置").grid(row=0, column=0, sticky="w", pady=(2, 4))
         self._monitor = ttk.Combobox(display, state="readonly", values=[
             label for _, label in self._monitor_choices
         ])
@@ -118,7 +118,7 @@ class SettingsWindow:
                                    if key == config.monitor_id))
         self._monitor.grid(row=1, column=0, sticky="ew")
         self._monitor.bind("<<ComboboxSelected>>", lambda _: self._edited())
-        ttk.Label(display, text="选择显示器后，浮窗会显示在该屏幕的任务栏旁。",
+        ttk.Label(display, text="在所选屏幕的任务栏上显示闪电图标和剩余度数。空间不足时请查看托盘图标。",
                   style="DormHint.TLabel", wraplength=440).grid(row=2, column=0, sticky="w", pady=(5, 13))
         ttk.Checkbutton(display, text="登录 Windows 后自动启动", variable=self._autostart,
                         command=self._edited).grid(row=3, column=0, sticky="w")
