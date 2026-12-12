@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "华东师大宿舍电量",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "使用 Microsoft Edge 的校园卡登录会话，为桌面程序读取宿舍剩余电量。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAttedVok4dGNWqgGt+m0JndGQmSlha3x7tDMFYqK5czIs7Kt6i70qP2pHVdQnZW5df+RQuSEXKJMvZAvUYNpU+rT6uVfpI2QDQWorffWsytsEEZyWrd+qMGz9OJVGgVzOuO8au0GltUowfiV1Fq22Qhb4L7fvLnhZRHX9ZvzYJE/zgSnvZnblkrq2AfDeX/G807edvE/QcBZiIvQT0BKGpOmI/bEQ8p+JGh20xddTDjXbS8ds+Jw16t6ElkqAt7VRslzhbXOpHZBvfApfYCTa/cJ1SZD81p0ilHviI8fQrg+nlgSjpfzM1p4tHmdLqEl2WO0q+Vq8D22fWpcTgPPITwIDAQAB",
   "minimum_chrome_version": "128",

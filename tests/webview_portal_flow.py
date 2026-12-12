@@ -44,6 +44,43 @@ def reply(page, original, **changes):
     page.evaluate("ack => chrome.webview.dispatchEvent(new MessageEvent('message', {data:ack}))", ack)
 
 
+def paced_selection_flow(page):
+    """The second room load keeps the labels but replaces the backend IDs."""
+    page.goto(PORTAL)
+    page.evaluate("""roomLabel => {
+        const form = document.getElementById("dorm");
+        const room = document.getElementById("room");
+        form.hidden = false;
+        window.steps = [];
+        form.addEventListener("change", ({target}) => {
+            steps.push([target.id, performance.now(), target.value]);
+        });
+        document.getElementById("floor").onchange = () => {
+            room.replaceChildren(new Option("请选择", ""), new Option(roomLabel, "previous"));
+            setTimeout(() => {
+                room.options[1].value = "current";
+                window.idsReadyAt = performance.now();
+            }, 450);
+        };
+        document.getElementById("query").addEventListener("click", () => {
+            steps.push(["query", performance.now(), room.value]);
+        });
+    }""", CONFIG["room"])
+    inject(page, phase="form", interactive=False)
+    request = message(page, 1, "phase")
+    assert request["phase"] == "read"
+    reply(page, request)
+    result = message(page, 2, "result")
+    reply(page, result)
+    steps = page.evaluate("window.steps")
+    assert [name for name, _, _ in steps] == ["area", "building", "floor", "room", "query"], steps
+    assert [value for _, _, value in steps[-2:]] == ["current", "current"], steps
+    assert steps[-2][1] - page.evaluate("window.idsReadyAt") >= 600, steps
+    gaps = [round(after[1] - before[1]) for before, after in zip(steps, steps[1:])]
+    assert min(gaps) >= 600, gaps
+    print(f"PASS: fresh room IDs and paced selection through query, gaps in ms: {gaps}.")
+
+
 def navigation_flow(context, page, fixture):
     base = "https://epay.ecnu.edu.cn/steps/"
     pages = {
@@ -138,18 +175,20 @@ def catalog_flow(context, page, events):
     # The first room on each branch is "001室". Select "001" exactly, then
     # verify that the query uses the new branch's actual option value.
     config = dict(CONFIG, area="南区", building="一号楼", floor="B1", room="001")
-    for change_under_ack in (True, False):
+    for change_under_ack, error in (("label", "选择发生变化"), ("id", "页面已更新"), (None, None)):
         page.goto(url)
         page.evaluate("dorm.hidden = false")
         inject(page, config=config, phase="form")
         request = message(page, 1, "phase")
         assert request["phase"] == "read"
-        if change_under_ack:
+        if change_under_ack == "label":
             page.evaluate("dorm.contentDocument.querySelector('#elcroom').selectedIndex = 2")
+        elif change_under_ack == "id":
+            page.evaluate("dorm.contentDocument.querySelector('#elcroom').selectedOptions[0].value = 'other-id'")
         reply(page, request)
-        response = message(page, 2, "error" if change_under_ack else "result")
-        if change_under_ack:
-            assert "选择发生变化" in response["message"] and not events
+        response = message(page, 2, "error" if error else "result")
+        if error:
+            assert error in response["message"] and not events, (response, events)
         else:
             assert response["value"] == "12.5" and events == ["catalog:query:new-1"], events
         reply(page, response)
@@ -232,6 +271,7 @@ def run():
             # Simulate the school redirect after any successful login.
             navigation_flow(context, page, fixture)
             catalog_flow(context, page, events)
+            paced_selection_flow(page)
             page.goto("data:text/html,<button>查询</button>")
             inject(page)
             assert page.evaluate("window.sent.length") == 0

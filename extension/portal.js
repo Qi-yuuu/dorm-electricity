@@ -287,6 +287,26 @@ async function runCampusPortal(send) {
       control.getAttribute("aria-disabled") !== "true" && control.getAttribute("aria-busy") !== "true";
   }
 
+  // A second response can replace IDs without changing the visible labels.
+  // Restart the quiet period on a new control, new data or a loading state.
+  const settleMs = 650;
+  function stabilityCheck() {
+    let previous, snapshot, since;
+    return (control, data) => {
+      if (!control || control !== previous || data !== snapshot) {
+        previous = control;
+        snapshot = data;
+        since = performance.now();
+        return false;
+      }
+      return performance.now() - since >= settleMs;
+    };
+  }
+
+  function optionSnapshot(control, choices = availableOptions(control)) {
+    return JSON.stringify([control.selectedIndex, choices.map(o => [optionLabel(o), o.value])]);
+  }
+
   function selected(control, index, value, exact = false) {
     if (control.tagName === "SELECT") {
       const opt = matchingOption(control, index, value, exact);
@@ -315,17 +335,19 @@ async function runCampusPortal(send) {
   }
 
   async function choose(index, value, exact = false) {
-    let openAt = 0;
+    const stable = stabilityCheck();
+    let opened = false;
     let clicked = false;
     await wait(() => {
       if (!exact) acknowledgeNotice();
       const control = field(index);
-      if (!ready(control) || (exact && control.tagName !== "SELECT")) return false;
+      if (!ready(control) || (exact && control.tagName !== "SELECT")) return stable(null);
       if (selected(control, index, value, exact)) return true;
       if (clicked) return false;
       if (control.tagName === "SELECT") {
         const option = matchingOption(control, index, value, exact);
-        if (!option || loadingDefaults(control, index)) return false;
+        if (!option || loadingDefaults(control, index)) return stable(null);
+        if (!stable(control, optionSnapshot(control))) return false;
         expectRefresh(index);
         control.selectedIndex = option.index;
         for (const name of ["input", "change"]) {
@@ -333,27 +355,31 @@ async function runCampusPortal(send) {
         }
         clicked = true;
       } else {
-        if (!openAt) {
+        if (!opened) {
           control.click();
-          openAt = Date.now();
+          opened = true;
         }
         const options = [...control.ownerDocument.querySelectorAll(optionSelector)].filter((o) =>
           shown(o) && o.getAttribute("aria-disabled") !== "true" && valueMatches(o.innerText, index, value));
-        if (options.length === 1) {
-          options[0].click();
-          clicked = true;
-        }
+        if (options.length !== 1) return stable(null);
+        if (!stable(options[0], options[0].getAttribute("data-value"))) return false;
+        options[0].click();
+        clicked = true;
       }
       return false;
     }, "选择" + fields[index] + "“" + value + "”");
   }
 
   function checkPath(path, doc, exact = false) {
-    if (!path.every((value, index) => {
+    const ids = path.map((value, index) => {
       const el = field(index);
-      return ready(el) && el.ownerDocument === doc && (!exact || el.tagName === "SELECT") &&
-        selected(el, index, value, exact);
-    })) throw new Error("网页中的宿舍选择发生变化，请重试。");
+      if (!ready(el) || el.ownerDocument !== doc || (exact && el.tagName !== "SELECT") ||
+          !selected(el, index, value, exact)) {
+        throw new Error("网页中的宿舍选择发生变化，请重试。");
+      }
+      return el.tagName === "SELECT" ? el.value : null;
+    });
+    return JSON.stringify(ids);
   }
 
   const validLabel = (s) => typeof s === "string" && s.length > 0 && s.length <= 80 &&
@@ -363,22 +389,16 @@ async function runCampusPortal(send) {
     let path = [];
     while (true) {
       for (let i = 0; i < path.length; i++) await choose(i, path[i], true);
-      let previous;
+      const stable = stabilityCheck();
       const options = await wait(() => {
         const el = field(path.length);
         if (!ready(el) || el.tagName !== "SELECT" || !shown(el)) {
-          previous = null;
-          return;
+          return stable(null);
         }
         const choices = availableOptions(el);
+        if (!choices.length) return stable(null);
+        if (!stable(el, optionSnapshot(el, choices))) return;
         const labels = choices.map(optionLabel);
-        // List updates can span several mutations. Require two consecutive
-        // identical snapshots, including the underlying option values.
-        const snapshot = JSON.stringify(choices.map((o) => [optionLabel(o), o.value]));
-        if (!labels.length || previous !== snapshot) {
-          previous = snapshot;
-          return;
-        }
         checkPath(path, el.ownerDocument, true);
         if (labels.length > 256 || !labels.every(validLabel) || new Set(labels).size !== labels.length) {
           throw new Error("学校页面的寝室选项重复或格式异常，请核对后重试。");
@@ -439,15 +459,22 @@ async function runCampusPortal(send) {
       if (!button) return exactAction("查询", [doc]);
       return shown(button) && ready(button) && normName(textOf(button)) === "查询" ? button : null;
     };
-    const button = await wait(query, "找到查询按钮");
+    const stable = stabilityCheck();
+    const {button, selection} = await wait(() => {
+      const button = query();
+      if (!ready(button)) return stable(null);
+      const selection = checkPath(values, doc);
+      if (stable(button, selection)) return {button, selection};
+    }, "确认寝室选项和查询按钮已就绪");
     const before = reading();
     let changed = false;
     const observer = before && new MutationObserver(() => { changed = true; });
     observer?.observe(before.element, {characterData: true, childList: true, subtree: true, attributes: true, attributeFilter: ["value"]});
     try {
       await advance("read");
-      checkPath(values, doc);
-      if (query() !== button) throw new Error("页面已更新，请重新查询。");
+      if (checkPath(values, doc) !== selection || query() !== button || !ready(button)) {
+        throw new Error("页面已更新，请重新查询。");
+      }
       button.click();
       const result = await wait(() => {
         const next = reading();
@@ -457,7 +484,11 @@ async function runCampusPortal(send) {
       }, "读取本次查询返回的剩余电量", 25000);
       // Dropdowns may still be present in a single-page portal. Never report
       // the returned number if the selection changed during the request.
-      if (values.some((v, i) => { const el = field(i); return el && !selected(el, i, v); })) {
+      const ids = JSON.parse(selection);
+      if (values.some((v, i) => {
+        const el = field(i);
+        return el && (!selected(el, i, v) || (ids[i] !== null && el.value !== ids[i]));
+      })) {
         throw new Error("查询期间房间发生变化，请重新查询。");
       }
       await send({type: "result", value: result.value});
