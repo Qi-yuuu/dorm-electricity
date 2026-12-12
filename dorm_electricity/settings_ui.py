@@ -4,17 +4,57 @@ import os
 import tkinter as tk
 from collections.abc import Callable, Sequence
 from sqlite3 import Error as DatabaseError
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from .config import DORM_FIELDS, Config, parse_threshold, validate_student
 
 
 MODE_HINTS = {
-    "webview": "点“立即查询”，在内置窗口自行选微信、账号密码或通行密钥登录。查询成功后窗口隐藏，普通 Edge 可以完全退出。学校要求重新登录时，再点“立即查询”。",
+    "webview": "首次点“立即查询”，在内置窗口用微信、账号密码或通行密钥登录。查询成功后可在“自动登录”中保存密码。普通 Edge 可以完全退出。",
     "close": "成功后关闭程序的查询页。若它是最后一页，Edge 窗口也会关闭。",
     "keep": "只剩查询页时保留一个等待页。可以手动最小化窗口。",
     "background": "请先授权，再到 edge://settings/system 开启关窗后继续运行后台扩展和应用。无普通窗口时，查询会短暂使用最小化窗口。彻底退出 Edge 或关机后停止更新，登录过期需手动验证。",
 }
+
+
+class _PasswordDialog(simpledialog.Dialog):
+    """Collect a new password once, without keeping a result on the dialog or in Config."""
+
+    def __init__(self, parent, student_id, save):
+        self._student_id = student_id
+        self._save = save
+        super().__init__(parent, "设置校园自动登录")
+
+    def body(self, master):
+        self.resizable(False, False)
+        panel = ttk.Frame(master, padding=(12, 8))
+        panel.pack()
+        ttk.Label(panel, text=f"校园账号   {self._student_id}", wraplength=360).pack(anchor="w")
+        ttk.Label(panel, text="统一登录中心密码").pack(anchor="w", pady=(12, 4))
+        self._password = ttk.Entry(panel, show="●", exportselection=False, width=32)
+        self._password.pack(fill="x")
+        ttk.Label(panel, text="学号和密码将保存在这台电脑的 Windows 凭据管理器中。仅在本人使用的 Windows 账户下启用。",
+                  style="DormHint.TLabel", wraplength=360).pack(anchor="w", pady=(10, 0))
+        return self._password
+
+    def buttonbox(self):
+        row = ttk.Frame(self)
+        row.pack(anchor="e", padx=16, pady=(0, 12))
+        ttk.Button(row, text="取消", command=self.cancel).pack(side="left", padx=(0, 6))
+        ttk.Button(row, text="保存并启用", command=self.ok, default="active").pack(side="left")
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+    def validate(self):
+        if not self._password.index("end"):
+            messagebox.showwarning("还没有填写密码", "请输入统一登录中心密码。", parent=self)
+            return False
+        return True
+
+    def apply(self):
+        password = self._password.get()
+        self._password.delete(0, "end")
+        self._save(password)
 
 
 class SettingsWindow:
@@ -26,6 +66,8 @@ class SettingsWindow:
         on_catalog: Callable[[str], None] | None = None,
         on_options: Callable[[tuple[str, ...]], None] | None = None,
         on_preview: Callable[[str], bool] | None = None,
+        on_save_login: Callable[[str], bool] | None = None,
+        on_forget_login: Callable[[], bool] | None = None,
     ):
         self.root = root
         self._saved = config
@@ -38,6 +80,9 @@ class SettingsWindow:
         self._request_options = on_options
         self._cancel = on_cancel
         self._preview = on_preview
+        self._save_login = on_save_login
+        self._forget_login = on_forget_login
+        self._login_enabled = self._login_eligible = self._login_busy = self._login_blocked = False
         self._current_message = ""
         self._current_error = False
         self._install_guide = None
@@ -98,33 +143,33 @@ class SettingsWindow:
                                  justify="left", wraplength=450)
         self._status.grid(row=1, column=0, sticky="w", pady=(7, 8))
 
-        tabs = ttk.Notebook(main)
+        self._tabs = tabs = ttk.Notebook(main)
         tabs.grid(row=2, column=0, sticky="ew")
-        dorm = ttk.Frame(tabs, padding=(12, 10))
+        self._dorm_tab = dorm = ttk.Frame(tabs, padding=(12, 10))
         display = ttk.Frame(tabs, padding=(12, 10))
         alerts = ttk.Frame(tabs, padding=(14, 14))
-        tabs.add(dorm, text="  学号与寝室  ")
+        self._login_tab = login = ttk.Frame(tabs, padding=(14, 14))
+        tabs.add(dorm, text="  寝室  ")
         tabs.add(display, text="  显示与启动  ")
         tabs.add(alerts, text="  低电量提醒  ")
+        tabs.add(login, text="  自动登录  ")
+        if not config.student_id:
+            tabs.select(login)
         dorm.columnconfigure(1, weight=1)
         display.columnconfigure(0, weight=1)
 
         self._boxes = {}
-        self._student = ttk.Entry(dorm, textvariable=self._fields["student_id"], width=32)
         for row, (key, label) in enumerate((
-            ("student_id", "学号"), ("area", "缴费区域"), ("building", "缴费楼栋"),
+            ("area", "缴费区域"), ("building", "缴费楼栋"),
             ("floor", "缴费楼层"), ("room", "缴费房间"),
         )):
             ttk.Label(dorm, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=3)
-            if key == "student_id":
-                field = self._student
-            else:
-                field = ttk.Combobox(dorm, textvariable=self._fields[key], state="readonly")
-                self._boxes[key] = field
-                field.bind("<<ComboboxSelected>>", lambda _event, key=key: self._select(key))
+            field = ttk.Combobox(dorm, textvariable=self._fields[key], state="readonly")
+            self._boxes[key] = field
+            field.bind("<<ComboboxSelected>>", lambda _event, key=key: self._select(key))
             field.grid(row=row, column=1, sticky="ew", pady=3)
         chooser = ttk.Frame(dorm)
-        chooser.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(9, 2))
+        chooser.grid(row=len(DORM_FIELDS), column=0, columnspan=2, sticky="ew", pady=(9, 2))
         chooser.columnconfigure(1, weight=1)
         self._catalog_button = ttk.Button(chooser, command=self._toggle_catalog)
         self._catalog_button.grid(row=0, column=0, sticky="w")
@@ -162,6 +207,7 @@ class SettingsWindow:
         if on_background_settings is None:
             self._background_settings.state(["disabled"])
         self._build_alerts(alerts)
+        self._build_login(login)
 
         connect = self._extension_setup = ttk.Frame(main)
         connect.grid(row=3, column=0, sticky="ew", pady=(12, 0))
@@ -188,6 +234,97 @@ class SettingsWindow:
         self.set_status()
         self.root.update_idletasks()
         self.root.minsize(self.root.winfo_reqwidth(), 1)
+
+    def _build_login(self, panel):
+        account = ttk.Frame(panel)
+        account.pack(fill="x")
+        ttk.Label(account, text="学号").pack(side="left", padx=(0, 12))
+        self._student = ttk.Entry(account, textvariable=self._fields["student_id"], width=20)
+        self._student.pack(side="left", fill="x", expand=True)
+        self._choose_room = ttk.Button(account, text="选择寝室", command=self._toggle_catalog)
+        self._choose_room.pack(side="left", padx=(10, 0))
+        self._student.bind("<Return>", lambda _event: self._choose_room.invoke())
+        ttk.Separator(panel).pack(fill="x", pady=10)
+        self._login_status = ttk.Label(panel)
+        self._login_status.pack(anchor="w")
+        self._login_hint = ttk.Label(panel, style="DormHint.TLabel", wraplength=388)
+        self._login_hint.pack(anchor="w", pady=(5, 10))
+        row = ttk.Frame(panel)
+        row.pack(anchor="w")
+        self._login_edit = ttk.Button(row, command=self._edit_login)
+        self._login_edit.pack(side="left", padx=(0, 8))
+        self._login_delete = ttk.Button(row, text="关闭并删除密码", command=self._delete_login)
+        self._login_delete.pack(side="left")
+        ttk.Separator(panel).pack(fill="x", pady=12)
+        self._startup_hint = ttk.Label(panel, wraplength=388)
+        self._startup_hint.pack(anchor="w")
+        ttk.Label(panel, text="密码保存在本机 Windows 凭据管理器中。更换学号会删除旧密码。",
+                  style="DormHint.TLabel", wraplength=388).pack(anchor="w", pady=(8, 0))
+
+    def set_login_state(self, enabled: bool, eligible: bool, busy: bool, blocked: bool = False):
+        self._login_enabled, self._login_eligible = enabled, eligible
+        self._login_busy, self._login_blocked = busy, blocked
+        self._update_login(self._draft())
+
+    def _update_login(self, draft):
+        saved = self._saved
+        enabled = self._login_enabled
+        changed = (draft.student_id != saved.student_id or draft.independent_webview != saved.independent_webview
+                   or draft.keep_edge_open != saved.keep_edge_open or draft.background_query != saved.background_query)
+        busy = self._login_busy or self._busy or self._catalog
+        available = saved.student_id and not changed and not busy
+        editable = available and saved.independent_webview and (enabled or self._login_eligible)
+        self._login_edit.configure(text="更新密码…" if enabled else "启用自动登录…")
+        self._login_edit.state(["!disabled"] if editable and self._save_login else ["disabled"])
+        self._login_delete.state(["!disabled"] if available and enabled and self._forget_login else ["disabled"])
+
+        paused = enabled and (self._login_blocked or not saved.independent_webview)
+        status = "已暂停" if paused else "已开启" if enabled else "未开启"
+        self._login_status.configure(text=f"后台自动登录  ·  {status}", style="DormError.TLabel" if paused else "TLabel")
+        if busy:
+            hint = "查询或选择寝室结束后，可以修改自动登录设置。"
+        elif not saved.room:
+            hint = "填好学号后点“选择寝室”。首次查询成功后，可按需开启自动登录。"
+        elif changed:
+            hint = "请先保存学号和查询模式，再设置自动登录。"
+        elif not saved.independent_webview:
+            hint = "请在“显示与启动”选择独立 WebView2 并保存。普通 Edge 模式不会使用保存的密码。"
+        elif paused:
+            hint = "请点“立即查询”手动验证。要恢复自动登录，请点“更新密码”重新保存。"
+        elif not enabled and not self._login_eligible:
+            hint = "先保存学号和寝室，点“立即查询”完成首次查询，再回来启用。"
+        else:
+            hint = "启用后，后台查询会在登录过期时尝试一次密码登录。遇到额外验证，请点“立即查询”。"
+        self._login_hint.configure(text=hint)
+        if draft.autostart != saved.autostart:
+            startup = "开机自启的更改将在保存设置后生效。"
+        elif saved.autostart:
+            startup = "登录 Windows 后，程序会自动启动。"
+        else:
+            startup = "要开机自启，请在“显示与启动”勾选“登录 Windows 后自动启动”并保存。"
+        self._startup_hint.configure(text=startup)
+
+    def _edit_login(self):
+        student_id = self._saved.student_id
+
+        def save(password):
+            # A scheduled query can begin while the dialog is open.
+            if self._saved.student_id != student_id or self._login_edit.instate(["disabled"]):
+                messagebox.showwarning("密码未保存", "设置已变化或查询已开始，请稍后重试。", parent=self.root)
+            elif self._save_login(password):
+                self.set_login_state(True, self._login_eligible, self._login_busy)
+
+        _PasswordDialog(self.root, student_id, save)
+
+    def _delete_login(self):
+        student_id = self._saved.student_id
+        if not messagebox.askyesno("关闭自动登录", f"确定删除本机为学号 {student_id} 保存的校园密码？"
+                                   "现有登录会话会保留。", parent=self.root):
+            return
+        if self._saved.student_id != student_id or self._login_delete.instate(["disabled"]):
+            messagebox.showwarning("密码未删除", "设置已变化或查询已开始，请稍后重试。", parent=self.root)
+        elif self._forget_login():
+            self.set_login_state(False, self._login_eligible, self._login_busy)
 
     def _build_alerts(self, panel):
         self._alert_switch = ttk.Checkbutton(panel, text="启用低电量提醒", variable=self._alert_enabled,
@@ -241,9 +378,11 @@ class SettingsWindow:
         try:
             validate_student(student)
         except ValueError as exc:
-            self._hint.set(str(exc))
+            self._tabs.select(self._login_tab)
+            self._login_hint.configure(text=str(exc))
             self._student.focus_set()
             return
+        self._tabs.select(self._dorm_tab)
         self._catalog = self._loading = True
         self._update_dorm()
         self._edited()
@@ -257,7 +396,7 @@ class SettingsWindow:
             self._boxes[key].configure(values=choices, state="readonly" if enabled else "disabled")
         self._catalog_button.configure(text="取消选择" if self._catalog else "从学校加载")
         if not self._catalog:
-            hint = "如需换寝室，重新加载学校选项。" if self._saved.room else "填写学号后加载寝室列表，需要校园登录。"
+            hint = "如需换寝室，重新加载学校选项。" if self._saved.room else "学号在“自动登录”页填写，无需启用自动登录。"
         elif self._loading:
             hint = "正在读取学校选项，请稍候…"
         elif self._fields["room"].get():
@@ -331,13 +470,18 @@ class SettingsWindow:
 
     def _edited(self):
         draft = self._draft()
+        self._update_login(draft)
         dirty = draft != self._saved
         self._notice.set("有未保存的更改" if dirty else "")
         changing_browser = draft.independent_webview != self._saved.independent_webview and not (self._busy or self._catalog)
-        if changing_browser:
+        if self._login_enabled and draft.student_id != self._saved.student_id and not (self._busy or self._loading):
+            self._message.set("保存新学号时会删除原学号的自动登录密码。")
+        elif changing_browser and self._login_enabled and not draft.independent_webview:
+            self._message.set("切换到普通 Edge 后，自动登录将暂停，密码仍保留在本机。")
+        elif changing_browser:
             self._message.set("保存设置后，将使用所选模式查询。")
         else:
-            default = "等待自动查询" if self._saved.room else "填写学号，点“从学校加载”，选好寝室后保存。"
+            default = "等待自动查询" if self._saved.room else "在“自动登录”页填写学号，选择寝室后保存。"
             self._message.set(self._current_message or default)
         self._status.configure(style="DormError.TLabel" if self._current_error and not changing_browser else "DormHint.TLabel")
         try:
@@ -351,6 +495,7 @@ class SettingsWindow:
         self._save_button.state(["!disabled"] if ready else ["disabled"])
         self._refresh.state(["disabled"] if self._catalog or (not self._busy and (dirty or not self._saved.room)) else ["!disabled"])
         self._catalog_button.state(["disabled"] if self._busy or not self._load_catalog else ["!disabled"])
+        self._choose_room.state(["disabled"] if self._busy or self._catalog or not self._load_catalog else ["!disabled"])
 
     def _submit(self):
         draft = self._draft()
@@ -439,5 +584,6 @@ class SettingsWindow:
     def show(self):
         self.root.deiconify()
         self.root.lift()
-        if not self._saved.student_id:
+        if not self._fields["student_id"].get().strip():
+            self._tabs.select(self._login_tab)
             self._student.focus_set()

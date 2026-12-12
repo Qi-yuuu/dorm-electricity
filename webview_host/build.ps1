@@ -26,8 +26,10 @@ $managed = Join-Path $extracted 'lib/net462'
 $core = Join-Path $managed 'Microsoft.Web.WebView2.Core.dll'
 $forms = Join-Path $managed 'Microsoft.Web.WebView2.WinForms.dll'
 $exe = Join-Path $output 'DormWebViewHost.exe'
-$sources = @((Join-Path $PSScriptRoot 'Program.cs'), (Join-Path $PSScriptRoot 'NoticeWindow.cs'))
-$inputs = @(Get-FileHash -LiteralPath ($sources + @($PSCommandPath, $compiler, $core, $forms)) -Algorithm SHA256)
+$sources = @('Program.cs', 'NoticeWindow.cs', 'AutoLogin.cs', 'CampusCredential.cs') |
+    ForEach-Object { Join-Path $PSScriptRoot $_ }
+$loginScript = Join-Path $PSScriptRoot 'CampusLogin.js'
+$inputs = @(Get-FileHash -LiteralPath ($sources + @($loginScript, $PSCommandPath, $compiler, $core, $forms)) -Algorithm SHA256)
 $fingerprint = ($inputs.Hash -join '-')
 $stamp = Join-Path $cache 'compiled-host.txt'
 $reuse = $false
@@ -36,7 +38,7 @@ if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $stamp)) {
     $reuse = $saved.Count -eq 2 -and $saved[0] -eq $fingerprint -and $saved[1] -eq (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 }
 if (!$reuse) {
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$exe" "/reference:$core" "/reference:$forms" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll @sources
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/out:$exe" "/resource:$loginScript,CampusLogin.js" "/reference:$core" "/reference:$forms" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll @sources
     if ($LASTEXITCODE -ne 0) { throw 'WebView2 host compilation failed.' }
     Set-Content -LiteralPath $stamp -Value @($fingerprint, (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash) -Encoding ascii
 }

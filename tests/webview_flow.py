@@ -23,12 +23,15 @@ from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS.parent))
+from dorm_electricity import credentials
+from dorm_electricity.auto_login import SavedLogin
 from dorm_electricity.config import Config, app_dir
 from dorm_electricity.webview_session import WebViewSession
 from webview_host.test_host import DELAY_NOTICE, certificate
 
 
 HOSTS = ("epay.ecnu.edu.cn", "sso.ecnu.edu.cn")
+LOGIN = "/login?service=https%3A%2F%2Fepay.ecnu.edu.cn%2Fepaycas%2Fj_spring_cas_security_check"
 STEPS = ["utilities", "electricity", "confirmed", "area=普陀校外公寓", "building=同普路1号楼",
          "floor=4", "room=1403", "query"]
 
@@ -44,7 +47,9 @@ def local_school(directory):
             fetch('/fixture-trace', {method:'POST', body:JSON.stringify(steps)});
         }
     }""")
-    state = {"balance": "17.20", "expired": False, "cookie_seen": [], "traces": [], "sso": 0}
+    state = {"balance": "17.20", "expired": False, "cookie_seen": [], "traces": [], "sso": 0,
+             "login": "/login", "submits": 0, "challenge": False, "reject": False}
+    login_fixture = (TESTS / "campus_login_fixture.html").read_text(encoding="utf-8")
     cookie = secrets.token_hex(16)
 
     class Handler(BaseHTTPRequestHandler):
@@ -55,16 +60,27 @@ def local_school(directory):
                 state["cookie_seen"].append(bool(old and old.value == cookie))
                 if state["expired"]:
                     self.send_response(302)
-                    self.send_header("Location", "https://" + HOSTS[1] + "/login")
+                    self.send_header("Location", "https://" + HOSTS[1] + state["login"])
                     self.end_headers()
                     return
                 body = fixture.replace("MOCK_RESULT", state["balance"])
                 self.send_response(200)
                 self.send_header("Set-Cookie", f"test_session={cookie}; Path=/; Secure; HttpOnly; SameSite=Lax")
-            elif host == HOSTS[1] and self.path == "/login":
+            elif host == HOSTS[1] and self.path == state["login"]:
                 state["sso"] += 1
-                body = "<!doctype html><title>模拟校园登录</title><button role='tab'>通行密钥</button>"
+                body = login_fixture + """<script>
+                    window.addEventListener("login-submit", () => location.replace("/simulated-submit"));
+                    </script>"""
+                if state["challenge"]:
+                    body += '<input autocomplete="one-time-code">'
                 self.send_response(200)
+            elif host == HOSTS[1] and self.path == "/simulated-submit":
+                state["submits"] += 1
+                state["expired"] = state["reject"]
+                self.send_response(302)
+                self.send_header("Location", "https://" + HOSTS[0] + "/epaycas/")
+                self.end_headers()
+                return
             else:
                 self.send_error(404)
                 return
@@ -187,6 +203,41 @@ def check_catalog(session, pid):
     session.idle()
 
 
+def check_auto_login(session, config, pid, school):
+    # This account was generated just for this isolated host. No real
+    # credentials, navigation to the network or password logging.
+    assert not credentials.has_login(config.student_id)
+    login = SavedLogin(config.student_id)
+
+    def background(expected):
+        session.begin(secrets.token_hex(16), config, False, authorize_login=login.authorize)
+        outcome = finish_query(session, pid, False)
+        assert outcome[0] == expected, outcome
+
+    try:
+        login.save("fixture-密'\"\\💡")
+        school["login"] = LOGIN + "&extra=other"
+        background("login_required")
+        assert not login.pending and not school["submits"]
+        school.update(login=LOGIN, challenge=True)
+        background("login_required")
+        assert not login.pending and not school["submits"]
+        school.update(challenge=False)
+        background("done")
+        assert login.pending and school["submits"] == 1 and school["traces"][-1] == STEPS
+        login.finish(True)
+        background("done")
+        assert not login.pending and school["submits"] == 1
+        school.update(expired=True, reject=True)
+        background("login_required")
+        assert login.pending and school["submits"] == 2
+        assert SavedLogin(config.student_id).blocked  # including after a crash
+        login.finish(False)
+        assert not login.authorize()
+    finally:
+        credentials.delete_login(config.student_id)
+
+
 def run(directory):
     with local_school(directory) as (school, routes, pin):
         args = (f'--host-resolver-rules="{routes}" --ignore-certificate-errors-spki-list={pin} '
@@ -194,7 +245,8 @@ def run(directory):
         with patch.dict(os.environ, LOCALAPPDATA=str(directory), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=args):
             os.environ.pop("WEBVIEW2_USER_DATA_FOLDER", None)
             session = WebViewSession()
-            config = Config("000000", "普陀校外公寓", "同普路1号楼", "4", "1403", independent_webview=True)
+            config = Config("test-" + secrets.token_hex(16), "普陀校外公寓", "同普路1号楼", "4", "1403",
+                            independent_webview=True)
             try:
                 session.begin_catalog(secrets.token_hex(16), config.student_id)
                 host = session.host
@@ -224,10 +276,11 @@ def run(directory):
                 assert school["sso"] == 1, school["sso"]
                 assert school["cookie_seen"] == [False, True, True, True], school["cookie_seen"]
                 assert school["traces"] == [STEPS, STEPS], school["traces"]
+                check_auto_login(session, config, pid, school)
             finally:
                 session.close()
     print("PASS: four live dropdowns without submitting, real WebView2 interactive result, hidden repeat with zero balance and same session cookie,"
-          " exact room selection, and hidden login expiry.")
+          " exact room selection, hidden login expiry, trusted password login, challenges and retry lock.")
 
 
 if __name__ == "__main__":

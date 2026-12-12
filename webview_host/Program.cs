@@ -27,7 +27,7 @@ namespace DormElectricity {
         }
     }
 
-    internal sealed class Host : Form {
+    internal sealed partial class Host : Form {
         private const string Portal = "https://epay.ecnu.edu.cn";
         private const string Sso = "https://sso.ecnu.edu.cn";
         private const string StartPage = Portal + "/epaycas/";
@@ -219,6 +219,7 @@ namespace DormElectricity {
         }
         private void Idle() {
             token = null; document = null; documentOrigin = null; navigation = 0;
+            allowLogin = loginRequested = false;
             catalog = catalogForm = false; optionsRequest = 0;
             noticeRequest = 0; noticeUntil = DateTime.MinValue;
             if (dismissDialog != null) dismissDialog();
@@ -233,6 +234,8 @@ namespace DormElectricity {
                 if (token != null) return;
                 token = key; interactive = Flag(cmd, "interactive"); reportedLogin = false;
                 catalog = Flag(cmd, "catalog"); catalogForm = false; optionsRequest = 0;
+                allowLogin = !interactive && !catalog && Flag(cmd, "autoLogin");
+                loginRequested = false;
                 if (catalog && !interactive) { Fail("请在设置中手动加载寝室选项。"); Idle(); return; }
                 document = null; documentOrigin = null; navigation = 0; firstNavigation = true;
                 noticeRequest = 0; noticeUntil = DateTime.MinValue;
@@ -250,7 +253,12 @@ namespace DormElectricity {
             if (key == null || key != token) return;
             if (op == "idle") { Idle(); return; }
             if (!Current(key, doc)) return;
-            if (op == "eval") {
+            if (op == "login") {
+                if (loginRequested && CanLogin(key, doc)) {
+                    allowLogin = false;
+                    await FillLogin(key, doc);
+                }
+            } else if (op == "eval") {
                 string script = Str(cmd, "script");
                 if (String.IsNullOrEmpty(script)) return;
                 string body = "(function(){const d=window.__ecnuDormDocument;" +
@@ -313,6 +321,10 @@ namespace DormElectricity {
                     (result != "false" && result != "true")) return;
                 document = doc; documentOrigin = origin;
                 if (result == "true" && !interactive) { LoginRequired(); return; }
+                if (!interactive && origin == Sso && (allowLogin || loginRequested)) {
+                    await CheckLogin(key, doc);
+                    return;
+                }
                 Emit(new { @event = "document", token, document, origin });
             } catch (Exception) { if (key == token && e.NavigationId == navigation) Fail("无法读取当前学校页面，请重试。"); }
         }

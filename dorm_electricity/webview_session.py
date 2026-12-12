@@ -90,15 +90,16 @@ class WebViewSession:
     def uses_account(self, student_id):
         return self.host is not None and self.profile == _profile(student_id) and self.host.process.poll() is None
 
-    def begin(self, token, config, interactive):
+    def begin(self, token, config, interactive, *, authorize_login=None):
         fields = config.query_fields()
-        self._begin(token, fields["student_id"], interactive, fields)
+        self._begin(token, fields["student_id"], interactive, fields,
+                    None if interactive or not config.independent_webview else authorize_login)
 
     def begin_catalog(self, token, student_id):
         """Use the account's profile for login but pass no identifying fields into the page."""
         self._begin(token, student_id, True, None)
 
-    def _begin(self, token, student_id, interactive, fields):
+    def _begin(self, token, student_id, interactive, fields, authorize_login=None):
         if not self.uses_account(student_id):
             self.close()
             profile = _profile(student_id)
@@ -108,6 +109,8 @@ class WebViewSession:
         self.catalog = fields is None
         self.fields = fields or {}
         self.interactive = interactive
+        self._authorize_login = authorize_login
+        self._signing_in = False
         self.token = token
         self.document = self.origin = None
         self.phase = "entry"
@@ -118,6 +121,8 @@ class WebViewSession:
         cmd = {"op": "start", "token": self.token, "interactive": self.interactive}
         if self.catalog:
             cmd["catalog"] = True
+        elif self._authorize_login is not None:
+            cmd["autoLogin"] = True
         self.host.commands.put(cmd)
 
     def request_options(self, path):
@@ -137,10 +142,13 @@ class WebViewSession:
         if self.token and self.host:
             self.host.commands.put({"op": "idle", "token": self.token})
         self.token = None
+        self._authorize_login = None
         self._clear_options()
 
     def progress(self):
         if self.origin == SSO:
+            if self._signing_in:
+                return "正在后台登录学校账号…"
             return "请在内置窗口选择扫码、账号密码或通行密钥登录。" if self.interactive else "正在检查校园登录状态…"
         if self.catalog and self.phase == "form":
             return "正在读取学校的寝室选项…"
@@ -151,6 +159,7 @@ class WebViewSession:
         if self.host:
             self.host.close()
         self.host = self.profile = self.token = None
+        self._authorize_login = None
         self._clear_options()
 
     def poll(self):
@@ -188,7 +197,18 @@ class WebViewSession:
         origin, document = event.get("origin"), event.get("document")
         if origin not in (SSO, EPAY) or not isinstance(document, str) or not document:
             return
-        if kind == "document":
+        if kind == "login_ready":
+            # Only a native top-level event can authorize a single attempt.
+            # A page's own messages arrive through the separate 'message' case.
+            if origin != SSO or self.interactive or self.catalog or self._authorize_login is None:
+                return
+            authorize, self._authorize_login = self._authorize_login, None
+            if not authorize():
+                return "login_required", "无法安全开始自动登录，请点“立即查询”手动验证。"
+            self._signing_in = True
+            self.document, self.origin = document, origin
+            self.host.commands.put({"op": "login", "token": self.token, "document": document})
+        elif kind == "document":
             if self.document == document:
                 return
             if self.catalog and self._choices:

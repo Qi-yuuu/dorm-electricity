@@ -14,10 +14,14 @@ import tkinter as tk
 from tkinter import messagebox
 
 from . import edge, store
+from .auto_login import SavedLogin
 from .config import Config, app_dir, load_config, parse_threshold, save_config, validate_student
 from .settings_ui import SettingsWindow
 from .webview_session import WebViewSession
 from .windows import WindowsShell, edge_window_open, enable_dpi_awareness, get_autostart, list_monitors, set_autostart
+
+
+LOGIN_STOPPED = "自动登录未完成，已暂停。点“立即查询”手动验证，或在“自动登录”中更新密码。"
 
 
 def quarter_slot(timestamp):
@@ -81,11 +85,14 @@ class Desktop:
         self.extension = None if self.config.independent_webview else edge.prepare_bridge()
         store.clear_jobs()
         self.paused = store.get_setting(self.pause_key, "")
+        self.login = SavedLogin(self.config.student_id)
+        self.login_eligible = False
         self.ui = SettingsWindow(root, self.config, [(m.id, m.label) for m in monitors],
                                  on_save=self.save, on_refresh=self.manual, on_cancel=self.cancel, on_install=self.install,
                                  on_hide=root.withdraw, on_background_settings=self.background_settings,
                                  on_catalog=self.load_catalog, on_options=self.request_options,
-                                 on_preview=self.preview_alert)
+                                 on_preview=self.preview_alert, on_save_login=self.save_login,
+                                 on_forget_login=self.forget_login)
         self.shell = WindowsShell(root, self.ui.show, self.manual, self.close)
         self.shell.set_monitor(self.config.monitor_id)
         self.slot = quarter_slot(time.time())
@@ -93,6 +100,8 @@ class Desktop:
             cached = store.get_setting("reading", {})
             if cached.get("room_key") == query_key(self.config):
                 self.value, self.updated = cached["value"], cached["updated"]
+                self.login_eligible = (self.config.independent_webview and store.valid_reading(self.value)
+                                       and cached.get("webview", True) is True)
             if self.paused:
                 self.message, self.error = self.paused, True
         self.render()
@@ -107,6 +116,9 @@ class Desktop:
         low = self.low_power
         self.ui.set_status(self.value, self.updated, self.message, busy=bool(self.token), error=self.error,
                            low_power=low)
+        self.ui.set_login_state(self.login.enabled, self.login_eligible,
+                                bool(self.token) or self.catalog_deadline is not None,
+                                blocked=self.login.blocked and not self.login.pending)
         text = "尚无读数" if self.value is None else f"{self.value} 度 · {self.updated}"
         if low:
             text = "电量偏低 · " + text
@@ -229,8 +241,39 @@ class Desktop:
         else:
             self.webview.close()
 
+    def save_login(self, password):
+        if (self.token or self.catalog_deadline is not None or not self.config.independent_webview
+                or not (self.login_eligible or self.login.enabled)):
+            return False
+        try:
+            self.login.save(password)
+        except (OSError, ValueError, sqlite3.Error):
+            self.render()
+            messagebox.showerror("无法启用自动登录", "请检查输入和 Windows 凭据管理器，再重试。", parent=self.root)
+            return False
+        self.paused = ""
+        self.message = "自动登录已启用。下次后台查询需要登录时将尝试一次。"
+        self.error = False
+        self.render()
+        return True
+
+    def forget_login(self):
+        if self.token or self.catalog_deadline is not None:
+            return False
+        try:
+            self.login.forget()
+        except (OSError, sqlite3.Error):
+            self.render()
+            messagebox.showerror("无法删除密码", "请检查 Windows 凭据管理器和本地设置后重试。", parent=self.root)
+            return False
+        self.message = "已删除本机保存的密码。" + ("请点“立即查询”恢复查询。" if self.paused else "")
+        self.error = False
+        self.render()
+        return True
+
     def save(self, config):
         different_room = not self.config.room or query_key(config) != query_key(self.config)
+        account_changed = self.config.student_id != config.student_id
         backend_changed = self.config.independent_webview != config.independent_webview
         if backend_changed and not config.independent_webview and self.extension is None:
             self.extension = edge.prepare_bridge()
@@ -238,7 +281,13 @@ class Desktop:
         set_autostart(config.autostart)
         try:
             save_config(config)
-        except OSError:
+            if account_changed and self.login.enabled:
+                try:
+                    self.login.forget()
+                except (OSError, sqlite3.Error) as exc:
+                    save_config(self.config)
+                    raise OSError("无法移除原学号的密码，请先在“自动登录”中关闭并删除密码。") from exc
+        except (OSError, ValueError):
             set_autostart(old_startup)
             raise
         if self.catalog_deadline is not None or different_room or backend_changed:
@@ -249,6 +298,10 @@ class Desktop:
         if different_room or backend_changed:
             store.clear_jobs()
             self.token = None
+            self.login.finish(False)
+            self.login_eligible = False
+            if account_changed:
+                self.login = SavedLogin(config.student_id)
         if different_room or config.alert_limit != self.config.alert_limit:
             store.set_setting("low_power_alert", None)
         self.config = config
@@ -284,7 +337,11 @@ class Desktop:
         store.clear_jobs()
         self.token = None
         self.slot = quarter_slot(time.time())
-        self.message = "Edge 已关闭，本次查询已结束。" if browser_closed else "已取消本次查询。"
+        if self.login.pending:
+            self.login.finish(False)
+            self.message = "查询已取消。下次自动登录前请更新密码。"
+        else:
+            self.message = "Edge 已关闭，本次查询已结束。" if browser_closed else "已取消本次查询。"
         self.error = False
         self.render()
 
@@ -306,7 +363,10 @@ class Desktop:
         if self.config.independent_webview:
             self.message = "正在打开内置校园登录窗口…" if interactive else "正在后台查询校园电量…"
             try:
-                self.webview.begin(self.token, self.config, interactive)
+                if not interactive and self.login.enabled and not self.login.blocked:
+                    self.webview.begin(self.token, self.config, False, authorize_login=self.login.authorize)
+                else:
+                    self.webview.begin(self.token, self.config, interactive)
             except (OSError, ValueError) as exc:
                 self.finish(str(exc), True, pause=True)
         elif interactive:
@@ -321,6 +381,9 @@ class Desktop:
             self.finish(str(exc), True, pause=True)
 
     def finish(self, message, error, pause=False):
+        if self.login.pending:
+            self.login.finish(False)
+            message, error, pause = LOGIN_STOPPED, True, True
         self.webview.idle()
         store.clear_jobs()
         self.token = None
@@ -351,10 +414,13 @@ class Desktop:
                 return
             job["value"] = value
         if status == "done":
+            self.login.finish(True)
             self.value = job["value"]
             self.updated = datetime.now().strftime("%Y-%m-%d %H:%M")
             room_key = query_key(self.config)
+            self.login_eligible = self.config.independent_webview
             store.set_setting("reading", {"room_key": room_key, "value": self.value,
+                                          "webview": self.config.independent_webview,
                                           "updated": self.updated})
             message = "查询成功，下次将在整刻自动更新。"
             if not self.check_alert(room_key):

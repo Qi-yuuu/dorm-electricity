@@ -83,6 +83,31 @@ class WebViewSessionTests(unittest.TestCase):
         self.assertNotEqual(initial, self.create.call_args.args[0])
         self.host.close.assert_called_once()
 
+    def test_native_login_authorization_is_one_time_and_never_a_web_message(self):
+        authorize = Mock(return_value=True)
+        self.session.idle()
+        self.host.commands.get_nowait()
+        self.session.begin(self.token, self.config, False, authorize_login=authorize)
+        self.assertTrue(self.host.commands.get_nowait()["autoLogin"])
+        self.send(event="login_ready", origin=SSO, document="old", token="stale")
+        self.send(event="login_ready", origin=EPAY, document="other")
+        self.action(1, "login_ready", origin=SSO, document="fake")
+        authorize.assert_not_called()
+        self.assertTrue(self.host.commands.empty())
+        for _ in range(2):
+            self.send(event="login_ready", origin=SSO, document="trusted")
+        authorize.assert_called_once_with()
+        self.assertEqual(self.host.commands.get_nowait(),
+                         {"op": "login", "token": self.token, "document": "trusted"})
+        self.assertTrue(self.host.commands.empty())
+        self.session.idle()
+        self.host.commands.get_nowait()
+        self.session.begin("manual", self.config, True, authorize_login=authorize)
+        self.assertNotIn("autoLogin", self.host.commands.get_nowait())
+        self.send(event="login_ready", token="manual", origin=SSO, document="manual")
+        authorize.assert_called_once_with()
+        self.assertTrue(self.host.commands.empty())
+
     def open_catalog(self):
         self.session.idle()
         self.assertEqual(self.host.commands.get_nowait()["op"], "idle")

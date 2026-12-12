@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<base href="https://sso.ecnu.edu.cn/">
+<title>模拟统一登录</title>
+<div role="tablist">
+  <button id="account" role="tab" aria-selected="true">账号密码Account</button>
+  <button id="passkey" role="tab" aria-selected="false">通行密钥</button>
+</div>
+<app-login-normal>
+  <form id="normalLoginForm" action="login" method="POST">
+    <input id="nameInput" autocomplete="username" name="username" maxlength="200">
+    <div class="passwordInput">
+      <input autocomplete="new-password" type="password" maxlength="200">
+    </div>
+    <input type="hidden" name="captcha_code">
+    <button id="submitBtn" class="login-button disabled"><span>立即登录</span></button>
+  </form>
+</app-login-normal>
+<form id="webauthnLoginForm" hidden>
+  <input name="username">
+  <button type="button" id="webauthSubmitBtn">立即登录</button>
+</form>
+<script>
+{
+  const find = id => document.getElementById(id);
+  const form = find("normalLoginForm");
+  const entered = new Set();
+  window.submissions = 0;
+  window.fieldEdits = 0;
+  for (const tab of [find("account"), find("passkey")]) {
+    tab.onclick = () => {
+      form.hidden = tab !== find("account");
+      find("webauthnLoginForm").hidden = !form.hidden;
+      find("account").setAttribute("aria-selected", String(!form.hidden));
+      find("passkey").setAttribute("aria-selected", String(form.hidden));
+    };
+  }
+  form.oninput = event => {
+    window.fieldEdits++;
+    entered.add(event.target);
+    // Simulate an Angular update after the previous event completed.
+    if (entered.size === 2) setTimeout(() => find("submitBtn").classList.remove("disabled"), 50);
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    window.submissions++;
+    window.dispatchEvent(new Event("login-submit"));
+  };
+}
+</script>
+</html>

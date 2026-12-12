@@ -36,13 +36,28 @@ class DormCatalogTests(unittest.TestCase):
         self.app = desktop.Desktop(root, Mock(), background=True, refresh_on_start=False)
         self.addCleanup(self.app.close)
         self.ui = self.app.ui
+        tabs = self.ui._tabs
+        self.assertEqual(tabs.tab(0, "text").strip(), "寝室")
+        self.assertEqual(tabs.tab(self.ui._login_tab, "text").strip(), "自动登录")
+        self.assertEqual(self.ui._student.master.master, self.ui._login_tab)
+        self.assertTrue(all(box.master == self.ui._dorm_tab for box in self.ui._boxes.values()))
         if not saved:
             self.assertEqual(self.ui._mode.get(), "webview")
+            self.assertEqual(tabs.select(), str(self.ui._login_tab))
+            tabs.select(self.ui._dorm_tab)
             self.ui._catalog_button.invoke()
+            self.assertEqual(tabs.select(), str(self.ui._login_tab))
+            self.assertIn("学号", self.ui._login_hint["text"])
             self.engine.begin_catalog.assert_not_called()
             self.ui._fields["student_id"].set(self.new.student_id)
-        self.ui._catalog_button.invoke()
+            self.ui._choose_room.invoke()
+        else:
+            self.assertEqual(tabs.select(), str(self.ui._dorm_tab))
+            self.ui._catalog_button.invoke()
+        self.assertEqual(tabs.select(), str(self.ui._dorm_tab))
+        self.assertTrue(self.ui._choose_room.instate(["disabled"]))
         self.engine.begin_catalog.assert_called_once()
+        self.assertEqual(self.engine.begin_catalog.call_args.args[1], self.new.student_id)
         self.assertTrue(self.ui._student.instate(["readonly"]))
         self.assertTrue(self.ui._save_button.instate(["disabled"]))
         self.assertTrue(self.ui._refresh.instate(["disabled"]))
@@ -85,6 +100,9 @@ class DormCatalogTests(unittest.TestCase):
         self.app.root.update_idletasks()
         self.engine.begin.assert_called_once_with(self.app.token, self.new, True)
         self.assertEqual(self.ui._catalog_button["text"], "从学校加载")
+        self.assertTrue(self.ui._choose_room.instate(["disabled"]))
+        self.app.cancel()
+        self.assertTrue(self.ui._choose_room.instate(["!disabled"]))
 
     def test_change_area_and_cancel_preserves_previous_reading(self):
         self.start()

@@ -72,8 +72,14 @@ def get_setting(name, default=None):
 
 
 def set_setting(name, value):
+    set_settings({name: value})
+
+
+def set_settings(values):
+    """Commit related preferences together."""
     with database() as db:
-        db.execute("INSERT OR REPLACE INTO setting VALUES (?, ?)", (name, json.dumps(value)))
+        db.executemany("INSERT OR REPLACE INTO setting VALUES (?, ?)",
+                       [(name, json.dumps(value)) for name, value in values.items()])
 
 
 def extension_ready():
